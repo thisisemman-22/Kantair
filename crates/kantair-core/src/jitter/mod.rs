@@ -1,4 +1,4 @@
-//! Fixed-capacity per-channel jitter buffer for real-time UDP audio frames.
+//! Fixed-capacity, self-healing per-channel jitter buffer for real-time UDP audio frames.
 
 /// Runtime telemetry reported by a channel's jitter buffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -8,9 +8,13 @@ pub struct JitterStats {
     pub dropped_late: u64,
     pub concealed_missing: u64,
     pub delivered_frames: u64,
+    pub resync_count: u64,
 }
 
 /// Fixed-slot ring jitter buffer keyed by wrapping 24-bit `seq_num`.
+///
+/// Automatically re-syncs if the sender clock drifts ahead/behind or pauses temporarily
+/// so packet loss never wedges into a permanent "all frames dropped" state.
 #[derive(Debug, Clone)]
 pub struct JitterBuffer {
     slots: Vec<Option<Vec<f32>>>,
@@ -19,13 +23,15 @@ pub struct JitterBuffer {
     target_frames: usize,
     next_seq: Option<u32>,
     primed: bool,
+    consecutive_late: u32,
+    consecutive_missing: u32,
     stats: JitterStats,
 }
 
 impl JitterBuffer {
     pub fn new(capacity_frames: usize, frame_samples: usize, target_frames: usize) -> Self {
-        let cap = capacity_frames.max(4);
-        let target = target_frames.clamp(1, cap - 1);
+        let cap = capacity_frames.max(8);
+        let target = target_frames.clamp(1, cap - 2);
         Self {
             slots: vec![None; cap],
             slot_seqs: vec![None; cap],
@@ -33,6 +39,8 @@ impl JitterBuffer {
             target_frames: target,
             next_seq: None,
             primed: false,
+            consecutive_late: 0,
+            consecutive_missing: 0,
             stats: JitterStats {
                 target_frames: target,
                 ..Default::default()
@@ -49,18 +57,36 @@ impl JitterBuffer {
                 // While priming before playback begins, accept earlier frames within window.
                 if !self.primed && (-delta) < self.slots.len() as i32 {
                     self.next_seq = Some(seq);
+                    self.consecutive_late = 0;
                 } else {
-                    self.stats.dropped_late += 1;
-                    return;
+                    self.consecutive_late += 1;
+                    if self.consecutive_late >= 4 {
+                        // Self-heal when receiver clock drifted ahead of sender sequence numbers.
+                        self.clear_slots();
+                        self.next_seq = Some(seq);
+                        self.primed = false;
+                        self.consecutive_late = 0;
+                        self.consecutive_missing = 0;
+                        self.stats.resync_count += 1;
+                    } else {
+                        self.stats.dropped_late += 1;
+                        return;
+                    }
                 }
             } else if delta >= self.slots.len() as i32 {
                 // Large jump (reconnect or severe burst): reset gracefully around latest packet.
                 self.clear_slots();
                 self.next_seq = Some(seq);
                 self.primed = false;
+                self.consecutive_late = 0;
+                self.consecutive_missing = 0;
+                self.stats.resync_count += 1;
+            } else {
+                self.consecutive_late = 0;
             }
         } else {
             self.next_seq = Some(seq);
+            self.consecutive_late = 0;
         }
 
         let idx = (seq as usize) % self.slots.len();
@@ -76,13 +102,27 @@ impl JitterBuffer {
         self.slot_seqs[idx] = Some(seq);
 
         self.refresh_buffered_count();
+
+        // Drift guard: if sender runs slightly faster than receiver, drop oldest frame to keep latency tight.
+        let max_queued = (self.target_frames + 4).min(self.slots.len() - 1);
+        while self.stats.buffered_frames > max_queued {
+            if let Some(exp) = self.next_seq {
+                let exp_idx = (exp as usize) % self.slots.len();
+                self.slot_seqs[exp_idx] = None;
+                self.next_seq = Some(exp.wrapping_add(1) & kantair_protocol::MAX_SEQ_NUM);
+                self.refresh_buffered_count();
+            } else {
+                break;
+            }
+        }
+
         if !self.primed && self.stats.buffered_frames >= self.target_frames {
             self.primed = true;
         }
     }
 
     /// Pop the next ordered frame into `out`. Returns `true` if real audio was delivered,
-    /// or `false` when still priming / concealing a missing packet (faded/silenced `out`).
+    /// or `false` when still priming / concealing a missing packet (silenced `out`).
     pub fn pop(&mut self, out: &mut [f32]) -> bool {
         let len = out.len().min(self.frame_samples);
         if !self.primed {
@@ -108,6 +148,7 @@ impl JitterBuffer {
                 if len < out.len() {
                     out[len..].fill(0.0);
                 }
+                self.consecutive_missing = 0;
                 self.stats.delivered_frames += 1;
                 self.refresh_buffered_count();
                 return true;
@@ -117,7 +158,17 @@ impl JitterBuffer {
         // Missing packet: output silence (Opus PLC replaces this when enabled).
         out.fill(0.0);
         self.stats.concealed_missing += 1;
-        self.refresh_buffered_count();
+        self.consecutive_missing += 1;
+        if self.consecutive_missing >= 6 {
+            // Sender paused or drifted severely: stop advancing next_seq and snap to next incoming packet.
+            self.clear_slots();
+            self.primed = false;
+            self.next_seq = None;
+            self.consecutive_missing = 0;
+            self.stats.resync_count += 1;
+        } else {
+            self.refresh_buffered_count();
+        }
         false
     }
 
@@ -127,7 +178,7 @@ impl JitterBuffer {
 
     /// Dynamically adjust target buffering depth in frames (clamped to buffer capacity).
     pub fn set_target_frames(&mut self, target_frames: usize) {
-        let clamped = target_frames.clamp(1, self.slots.len() - 1);
+        let clamped = target_frames.clamp(1, self.slots.len() - 2);
         self.target_frames = clamped;
         self.stats.target_frames = clamped;
         if !self.primed && self.stats.buffered_frames >= self.target_frames {
@@ -179,12 +230,50 @@ mod tests {
         assert_eq!(out, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(jb.stats().concealed_missing, 1);
 
-        // Late frame 9 is dropped
+        // Single late frame 9 is dropped
         jb.push(9, &[0.2; 4]);
         assert_eq!(jb.stats().dropped_late, 1);
 
         // Live target preset update
         jb.set_target_frames(4);
         assert_eq!(jb.stats().target_frames, 4);
+    }
+
+    #[test]
+    fn self_heals_after_clock_drift_and_sender_pause() {
+        let mut jb = JitterBuffer::new(16, 4, 2);
+        let mut out = [0.0f32; 4];
+
+        // Prime and play 100..101
+        jb.push(100, &[0.1; 4]);
+        jb.push(101, &[0.2; 4]);
+        assert!(jb.pop(&mut out));
+        assert!(jb.pop(&mut out));
+
+        // Simulate receiver clock running ahead by draining 6 missing ticks (sender paused)
+        for _ in 0..6 {
+            assert!(!jb.pop(&mut out));
+        }
+        assert!(jb.stats().resync_count >= 1);
+
+        // Sender resumes at older seq 50 -> buffer snaps cleanly back and delivers
+        jb.push(50, &[0.7; 4]);
+        jb.push(51, &[0.8; 4]);
+        assert!(jb.pop(&mut out));
+        assert_eq!(out, [0.7; 4]);
+        assert!(jb.pop(&mut out));
+        assert_eq!(out, [0.8; 4]);
+
+        // Simulate repeated late frames (clock drifted slightly behind expected seq)
+        for _ in 0..3 {
+            jb.pop(&mut out); // advances expected seq slightly ahead
+        }
+        jb.push(40, &[0.3; 4]);
+        jb.push(41, &[0.4; 4]);
+        jb.push(42, &[0.5; 4]);
+        jb.push(43, &[0.6; 4]); // 4th consecutive late triggers self-heal resync
+        jb.push(44, &[0.9; 4]);
+        assert!(jb.pop(&mut out));
+        assert_eq!(out, [0.6; 4]);
     }
 }

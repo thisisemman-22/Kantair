@@ -1,10 +1,10 @@
 //! Real-time `HostEngine` (multi-mic UDP mixer + DSP + WASAPI/output) and `MicEngine` (capture + UDP TX).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use kantair_protocol::{
     PacketFlags, PairingUri, DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT, MAX_PACKET_LEN,
     MDNS_SERVICE_TYPE,
 };
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +24,49 @@ use crate::jitter::JitterBuffer;
 use crate::net::{detect_lan_ipv4, render_pairing_qr_svg, MdnsAdvertiser};
 
 const MAX_CLIENTS: u8 = 8;
+const MAX_HOST_EVENTS: usize = 12;
 const OUTPUT_RING_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 4; // 250 ms safety capacity
 const INPUT_RING_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 4;
+
+/// RAII guard requesting 1 ms timer resolution on Windows (`timeBeginPeriod(1)`),
+/// eliminating the default 15.6 ms OS sleep granularity that starves 5 ms audio frames.
+struct HighResTimerGuard;
+
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeBeginPeriod(u_period: u32) -> u32;
+            }
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+/// User-facing status/warning/error event emitted by `HostEngine` for toast notifications.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostEvent {
+    pub id: u64,
+    pub kind: String,
+    pub message: String,
+}
 
 fn now_us(origin: Instant) -> u64 {
     origin.elapsed().as_micros() as u64
@@ -83,6 +124,7 @@ pub struct HostSnapshot {
     pub master_peak: f32,
     pub limiter_gr: f32,
     pub clients: Vec<ClientSnapshot>,
+    pub recent_events: Vec<HostEvent>,
 }
 
 struct ClientSlot {
@@ -101,6 +143,8 @@ struct ClientSlot {
     rtt_ms: f32,
     packets_received: u64,
     last_seen: Instant,
+    last_loss_warn: Option<Instant>,
+    ctrl_tx: mpsc::Sender<ControlMessage>,
 }
 
 struct HostSharedState {
@@ -115,11 +159,25 @@ struct HostSharedState {
     output_device_name: String,
     audio_error: Option<String>,
     clients: HashMap<u8, ClientSlot>,
+    events: VecDeque<HostEvent>,
+    next_event_id: u64,
     next_client_id: u8,
     origin: Instant,
 }
 
 impl HostSharedState {
+    fn push_event(&mut self, kind: &str, message: impl Into<String>) {
+        let id = self.next_event_id;
+        self.next_event_id += 1;
+        self.events.push_back(HostEvent {
+            id,
+            kind: kind.to_string(),
+            message: message.into(),
+        });
+        while self.events.len() > MAX_HOST_EVENTS {
+            self.events.pop_front();
+        }
+    }
     fn alloc_client_id(&mut self) -> Option<u8> {
         for _ in 0..MAX_CLIENTS {
             let id = self.next_client_id;
@@ -184,6 +242,8 @@ impl HostEngine {
             output_device_name: "Not started".to_string(),
             audio_error: None,
             clients: HashMap::new(),
+            events: VecDeque::new(),
+            next_event_id: 1,
             next_client_id: 1,
             origin: Instant::now(),
         };
@@ -374,6 +434,7 @@ impl HostEngine {
             thread::Builder::new()
                 .name("kantair-host-mixer".to_string())
                 .spawn(move || {
+                    let _timer = HighResTimerGuard::acquire();
                     let mut prod = out_prod_slot.lock().ok().and_then(|mut g| g.take());
                     let frame_dur = Duration::from_millis(5);
                     let mut next_tick = Instant::now() + frame_dur;
@@ -388,49 +449,97 @@ impl HostEngine {
                             }
                         }
 
-                        mix_buf.fill(0.0);
-                        {
-                            if let Ok(mut st) = shared_mix.lock() {
-                                let now = Instant::now();
-                                st.clients.retain(|_, c| now.duration_since(c.last_seen) < Duration::from_secs(12));
-
-                                let active_codec = st.active_codec;
-                                for slot in st.clients.values_mut() {
-                                    let delivered = slot.jitter.pop(&mut ch_buf);
-                                    if slot.remote_muted {
-                                        ch_buf.fill(0.0);
-                                    } else if !delivered
-                                        && slot.packets_received > 0
-                                        && active_codec == CodecKind::Opus
-                                    {
-                                        if let Some(opus) = slot.opus.as_mut() {
-                                            let _ = opus.decode_plc(&mut ch_buf);
+                        // Catch up at most 3 frames if the OS briefly stalled the mixer thread.
+                        let mut ticks = 0u8;
+                        while Instant::now() >= next_tick && ticks < 3 {
+                            mix_buf.fill(0.0);
+                            let mut loss_warnings: Vec<String> = Vec::new();
+                            let mut timed_out: Vec<String> = Vec::new();
+                            {
+                                if let Ok(mut st) = shared_mix.lock() {
+                                    let now = Instant::now();
+                                    let stale_ids: Vec<u8> = st
+                                        .clients
+                                        .values()
+                                        .filter(|c| now.duration_since(c.last_seen) >= Duration::from_secs(12))
+                                        .map(|c| c.client_id)
+                                        .collect();
+                                    for cid in stale_ids {
+                                        if let Some(removed) = st.clients.remove(&cid) {
+                                            timed_out.push(removed.name);
                                         }
                                     }
-                                    let meter = slot.strip.process_frame(&mut ch_buf);
-                                    slot.peak = meter.peak;
-                                    slot.rms = meter.rms;
-                                    slot.gate_open = meter.gate_open;
-                                    for (dst, src) in mix_buf.iter_mut().zip(ch_buf.iter()) {
-                                        *dst += *src;
+
+                                    let active_codec = st.active_codec;
+                                    for slot in st.clients.values_mut() {
+                                        let delivered = slot.jitter.pop(&mut ch_buf);
+                                        if slot.remote_muted {
+                                            ch_buf.fill(0.0);
+                                        } else if !delivered
+                                            && slot.packets_received > 0
+                                            && active_codec == CodecKind::Opus
+                                        {
+                                            if let Some(opus) = slot.opus.as_mut() {
+                                                let _ = opus.decode_plc(&mut ch_buf);
+                                            }
+                                        }
+                                        let meter = slot.strip.process_frame(&mut ch_buf);
+                                        slot.peak = meter.peak;
+                                        slot.rms = meter.rms;
+                                        slot.gate_open = meter.gate_open;
+                                        for (dst, src) in mix_buf.iter_mut().zip(ch_buf.iter()) {
+                                            *dst += *src;
+                                        }
+
+                                        let jstats = slot.jitter.stats();
+                                        let total = slot.packets_received + jstats.concealed_missing + jstats.dropped_late;
+                                        if total >= 200 {
+                                            let lost = jstats.concealed_missing + jstats.dropped_late;
+                                            let ratio = (lost as f32) / (total as f32);
+                                            let due = slot
+                                                .last_loss_warn
+                                                .map(|t| now.duration_since(t) >= Duration::from_secs(20))
+                                                .unwrap_or(true);
+                                            if ratio > 0.10 && due {
+                                                slot.last_loss_warn = Some(now);
+                                                loss_warnings.push(format!(
+                                                    "High packet loss on {} ({:.0}%). Try Opus or Party Wi-Fi.",
+                                                    slot.name,
+                                                    ratio * 100.0
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    let peak = st.master.process_frame(&mut mix_buf);
+                                    st.master_peak = peak;
+                                    for name in timed_out {
+                                        st.push_event("warning", format!("{name} timed out and disconnected"));
+                                    }
+                                    for msg in loss_warnings {
+                                        st.push_event("warning", msg);
                                     }
                                 }
-                                let peak = st.master.process_frame(&mut mix_buf);
-                                st.master_peak = peak;
                             }
-                        }
 
-                        if let Some(p) = prod.as_mut() {
-                            let _ = p.push_slice(&mix_buf);
+                            if let Some(p) = prod.as_mut() {
+                                let _ = p.push_slice(&mix_buf);
+                            }
+
+                            next_tick += frame_dur;
+                            ticks += 1;
                         }
 
                         let now = Instant::now();
-                        if next_tick > now {
-                            thread::sleep(next_tick - now);
-                        }
-                        next_tick += frame_dur;
                         if next_tick < now {
                             next_tick = now + frame_dur;
+                        }
+                        if next_tick > now {
+                            let rem = next_tick - now;
+                            if rem > Duration::from_micros(1500) {
+                                thread::sleep(rem - Duration::from_millis(1));
+                            } else {
+                                thread::yield_now();
+                            }
                         }
                     }
                 })
@@ -458,8 +567,9 @@ impl HostEngine {
         *self.out_stream.lock().unwrap() = Some(stream);
         *self.out_producer.lock().unwrap() = Some(prod);
         if let Ok(mut st) = self.shared.lock() {
-            st.output_device_name = name;
+            st.output_device_name = name.clone();
             st.audio_error = None;
+            st.push_event("info", format!("Output switched to {name}"));
         }
         Ok(())
     }
@@ -518,7 +628,12 @@ impl HostEngine {
 
     pub fn kick_client(&self, client_id: u8) {
         if let Ok(mut st) = self.shared.lock() {
-            st.clients.remove(&client_id);
+            if let Some(slot) = st.clients.remove(&client_id) {
+                let _ = slot.ctrl_tx.send(ControlMessage::Kicked {
+                    reason: "You were removed from this session by the Host.".to_string(),
+                });
+                st.push_event("info", format!("Removed {} from room", slot.name));
+            }
         }
     }
 
@@ -583,6 +698,7 @@ impl HostEngine {
             master_peak: st.master_peak,
             limiter_gr: st.master.limiter.gain_reduction(),
             clients,
+            recent_events: st.events.iter().cloned().collect(),
         }
     }
 }
@@ -601,7 +717,8 @@ fn handle_client_control(
 ) {
     // Accepted sockets may inherit non-blocking mode from the listener on Windows/Unix.
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    // Short read timeout lets us check outgoing kick/control notifications promptly.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
     let _ = stream.set_nodelay(true);
     let read_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -610,13 +727,29 @@ fn handle_client_control(
     let mut reader = BufReader::new(read_stream);
     let mut line = String::new();
     let mut assigned_id: Option<u8> = None;
-    let mut last_ping_at: Option<Instant> = None;
+    let mut ctrl_rx: Option<mpsc::Receiver<ControlMessage>> = None;
+    let mut last_activity = Instant::now();
 
     while running.load(Ordering::Relaxed) {
+        if let Some(rx) = ctrl_rx.as_ref() {
+            while let Ok(out_msg) = rx.try_recv() {
+                let is_kick = matches!(out_msg, ControlMessage::Kicked { .. });
+                let _ = write_control_msg(&mut stream, &out_msg);
+                if is_kick {
+                    return;
+                }
+            }
+        }
+
+        if last_activity.elapsed() >= Duration::from_secs(15) {
+            break;
+        }
+
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
+                last_activity = Instant::now();
                 let msg: ControlMessage = match serde_json::from_str(line.trim()) {
                     Ok(m) => m,
                     Err(_) => continue,
@@ -627,16 +760,17 @@ fn handle_client_control(
                         pin,
                         preferred_codec,
                     } => {
+                        let (tx, rx) = mpsc::channel();
                         let (welcome, rejected) = {
                             let mut st = shared.lock().unwrap();
                             if let Some(required) = st.pin.as_deref() {
                                 if pin.as_deref() != Some(required) {
                                     (None, Some("Invalid Room PIN".to_string()))
                                 } else {
-                                    register_slot(&mut st, client_name, addr, preferred_codec)
+                                    register_slot(&mut st, client_name, addr, preferred_codec, tx)
                                 }
                             } else {
-                                register_slot(&mut st, client_name, addr, preferred_codec)
+                                register_slot(&mut st, client_name, addr, preferred_codec, tx)
                             }
                         };
                         if let Some(reason) = rejected {
@@ -645,6 +779,7 @@ fn handle_client_control(
                         }
                         if let Some((cid, resp)) = welcome {
                             assigned_id = Some(cid);
+                            ctrl_rx = Some(rx);
                             let _ = write_control_msg(&mut stream, &resp);
                         }
                     }
@@ -654,9 +789,6 @@ fn handle_client_control(
                             let t = now_us(st.origin);
                             if let Some(slot) = st.clients.get_mut(&client_id) {
                                 slot.last_seen = Instant::now();
-                                if let Some(prev) = last_ping_at.replace(Instant::now()) {
-                                    let _ = prev;
-                                }
                             }
                             t
                         };
@@ -690,20 +822,27 @@ fn handle_client_control(
                     }
                     ControlMessage::Goodbye { client_id } => {
                         if let Ok(mut st) = shared.lock() {
-                            st.clients.remove(&client_id);
+                            if let Some(removed) = st.clients.remove(&client_id) {
+                                st.push_event("info", format!("{} disconnected", removed.name));
+                            }
                         }
-                        break;
+                        return;
                     }
                     _ => {}
                 }
             }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => break,
         }
     }
 
     if let Some(cid) = assigned_id {
         if let Ok(mut st) = shared.lock() {
-            st.clients.remove(&cid);
+            if let Some(removed) = st.clients.remove(&cid) {
+                st.push_event("info", format!("{} disconnected", removed.name));
+            }
         }
     }
 }
@@ -713,6 +852,7 @@ fn register_slot(
     client_name: String,
     addr: SocketAddr,
     _preferred_codec: CodecKind,
+    ctrl_tx: mpsc::Sender<ControlMessage>,
 ) -> (Option<(u8, ControlMessage)>, Option<String>) {
     let Some(client_id) = st.alloc_client_id() else {
         return (None, Some("Room is full (max 8 mics)".to_string()));
@@ -725,7 +865,7 @@ fn register_slot(
     };
     let slot = ClientSlot {
         client_id,
-        name: display_name,
+        name: display_name.clone(),
         remote_ip: addr.ip().to_string(),
         strip: ChannelStrip::new(SAMPLE_RATE_HZ as f32),
         jitter: JitterBuffer::new(16, FRAME_SAMPLES_5MS, st.jitter_preset.target_frames()),
@@ -739,10 +879,13 @@ fn register_slot(
         rtt_ms: 0.0,
         packets_received: 0,
         last_seen: Instant::now(),
+        last_loss_warn: None,
+        ctrl_tx,
     };
     let active_codec = st.active_codec;
     let audio_port = st.audio_port;
     st.clients.insert(client_id, slot);
+    st.push_event("success", format!("{display_name} joined the room"));
     (
         Some((
             client_id,
@@ -777,6 +920,9 @@ pub struct MicSnapshot {
     pub connected: bool,
     pub status: String,
     pub error: Option<String>,
+    pub kicked: bool,
+    pub disconnect_reason: Option<String>,
+    pub reconnect_attempt: u32,
     pub host_ip: Option<String>,
     pub client_id: Option<u8>,
     pub active_codec: CodecKind,
@@ -797,6 +943,9 @@ struct MicSharedState {
     connected: bool,
     status: String,
     error: Option<String>,
+    kicked: bool,
+    disconnect_reason: Option<String>,
+    reconnect_attempt: u32,
     host_ip: Option<String>,
     client_id: Option<u8>,
     active_codec: CodecKind,
@@ -831,6 +980,9 @@ impl MicEngine {
                 connected: false,
                 status: "Ready".to_string(),
                 error: None,
+                kicked: false,
+                disconnect_reason: None,
+                reconnect_attempt: 0,
                 host_ip: None,
                 client_id: None,
                 active_codec: CodecKind::Pcm16,
@@ -922,6 +1074,9 @@ impl MicEngine {
         {
             let mut st = self.shared.lock().unwrap();
             st.connected = true;
+            st.kicked = false;
+            st.disconnect_reason = None;
+            st.reconnect_attempt = 0;
             st.status = if audio_warning.is_some() {
                 "Connected (no mic)".to_string()
             } else {
@@ -1050,23 +1205,38 @@ impl MicEngine {
                                 }
                             }
                             Ok(_) => {
-                                if let Ok(ControlMessage::Pong { sent_us, .. }) =
-                                    serde_json::from_str::<ControlMessage>(line.trim())
-                                {
-                                    let rtt_us = now_us(origin).saturating_sub(sent_us);
-                                    let rtt_ms = (rtt_us as f32) / 1000.0;
-                                    let sync_msg = {
-                                        let mut st = shared_ctrl.lock().unwrap();
-                                        st.rtt_ms = rtt_ms;
-                                        ControlMessage::ClientUpdate {
-                                            client_id: current_cid,
-                                            input_gain_db: st.gain_trim_db,
-                                            muted: st.muted,
-                                            ptt_mode: st.ptt_mode,
-                                            rtt_ms: Some(rtt_ms),
+                                match serde_json::from_str::<ControlMessage>(line.trim()) {
+                                    Ok(ControlMessage::Pong { sent_us, .. }) => {
+                                        let rtt_us = now_us(origin).saturating_sub(sent_us);
+                                        let rtt_ms = (rtt_us as f32) / 1000.0;
+                                        let sync_msg = {
+                                            let mut st = shared_ctrl.lock().unwrap();
+                                            st.rtt_ms = rtt_ms;
+                                            ControlMessage::ClientUpdate {
+                                                client_id: current_cid,
+                                                input_gain_db: st.gain_trim_db,
+                                                muted: st.muted,
+                                                ptt_mode: st.ptt_mode,
+                                                rtt_ms: Some(rtt_ms),
+                                            }
+                                        };
+                                        let _ = write_control_msg(&mut tcp, &sync_msg);
+                                    }
+                                    Ok(ControlMessage::Kicked { reason }) => {
+                                        if let Ok(mut st) = shared_ctrl.lock() {
+                                            st.connected = false;
+                                            st.kicked = true;
+                                            st.disconnect_reason = Some(reason);
+                                            st.status = "Removed by Host".to_string();
+                                            st.reconnect_attempt = 0;
+                                            st.level = 0.0;
+                                            st.rtt_ms = 0.0;
                                         }
-                                    };
-                                    let _ = write_control_msg(&mut tcp, &sync_msg);
+                                        // Stop UDP TX and prevent auto-reconnect after explicit kick.
+                                        running_ctrl.store(false, Ordering::SeqCst);
+                                        return;
+                                    }
+                                    _ => {}
                                 }
                             }
                             Err(_) => {}
@@ -1098,6 +1268,7 @@ impl MicEngine {
             thread::Builder::new()
                 .name("kantair-mic-udp-tx".to_string())
                 .spawn(move || {
+                    let _timer = HighResTimerGuard::acquire();
                     let mut pcm_enc = Pcm16Codec::new();
                     let mut opus_enc = if active_codec == CodecKind::Opus {
                         OpusCodec::new(SAMPLE_RATE_HZ, FRAME_SAMPLES_5MS).ok()
@@ -1113,6 +1284,34 @@ impl MicEngine {
                     let mut next_tick = Instant::now() + frame_dur;
 
                     while running_tx.load(Ordering::Relaxed) {
+                        if test_tone {
+                            let now = Instant::now();
+                            if next_tick > now {
+                                let rem = next_tick - now;
+                                if rem > Duration::from_micros(1500) {
+                                    thread::sleep(rem - Duration::from_millis(1));
+                                } else {
+                                    thread::yield_now();
+                                }
+                            }
+                            next_tick += frame_dur;
+                            if next_tick < Instant::now() {
+                                next_tick = Instant::now() + frame_dur;
+                            }
+                        } else {
+                            // Hardware-clock pacing: wait for one full 5 ms frame from the mic stream.
+                            while cons.occupied_len() < FRAME_SAMPLES_5MS {
+                                if !running_tx.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            // Drop oldest excess if queue built past 20 ms so live latency stays low.
+                            while cons.occupied_len() > FRAME_SAMPLES_5MS * 4 {
+                                let _ = cons.skip(FRAME_SAMPLES_5MS);
+                            }
+                        }
+
                         let (muted, gain_db) = {
                             let st = shared_tx.lock().unwrap();
                             (st.muted, st.gain_trim_db)
@@ -1177,15 +1376,6 @@ impl MicEngine {
                                 st.packets_sent += 1;
                             }
                         }
-
-                        let now = Instant::now();
-                        if next_tick > now {
-                            thread::sleep(next_tick - now);
-                        }
-                        next_tick += frame_dur;
-                        if next_tick < now {
-                            next_tick = now + frame_dur;
-                        }
                     }
                 })
                 .map_err(|e| format!("spawn mic udp-tx thread: {e}"))?,
@@ -1205,8 +1395,20 @@ impl MicEngine {
             st.connected = false;
             st.status = "Ready".to_string();
             st.client_id = None;
+            st.reconnect_attempt = 0;
             st.level = 0.0;
             st.rtt_ms = 0.0;
+        }
+    }
+
+    pub fn clear_notice(&self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.kicked = false;
+            st.disconnect_reason = None;
+            st.error = None;
+            if !st.connected {
+                st.status = "Ready".to_string();
+            }
         }
     }
 
@@ -1237,6 +1439,9 @@ impl MicEngine {
             connected: st.connected,
             status: st.status.clone(),
             error: st.error.clone(),
+            kicked: st.kicked,
+            disconnect_reason: st.disconnect_reason.clone(),
+            reconnect_attempt: st.reconnect_attempt,
             host_ip: st.host_ip.clone(),
             client_id: st.client_id,
             active_codec: st.active_codec,
@@ -1271,15 +1476,23 @@ fn attempt_reconnect(
 ) -> Option<(TcpStream, BufReader<TcpStream>, u8, u16)> {
     if let Ok(mut st) = shared.lock() {
         st.connected = false;
+        st.reconnect_attempt = 0;
         st.status = "Reconnecting…".to_string();
     }
 
+    let mut attempt: u32 = 0;
     while running.load(Ordering::Relaxed) {
         for _ in 0..20 {
             if !running.load(Ordering::Relaxed) {
                 return None;
             }
             thread::sleep(Duration::from_millis(100));
+        }
+
+        attempt += 1;
+        if let Ok(mut st) = shared.lock() {
+            st.reconnect_attempt = attempt;
+            st.status = format!("Reconnecting (#{attempt})…");
         }
 
         let mut tcp = match TcpStream::connect_timeout(&ctrl_addr, Duration::from_secs(3)) {
@@ -1322,6 +1535,9 @@ fn attempt_reconnect(
                 st.connected = true;
                 st.status = "Connected".to_string();
                 st.error = None;
+                st.kicked = false;
+                st.disconnect_reason = None;
+                st.reconnect_attempt = 0;
                 st.client_id = Some(client_id);
                 st.active_codec = active_codec;
                 st.dirty_update = true;
@@ -1422,6 +1638,41 @@ mod tests {
         assert_eq!(snap.active_codec, CodecKind::Opus);
         assert!(snap.clients[0].packets_received > 10);
         assert!(snap.master_peak > 0.01, "expected Opus audio through DSP bus");
+
+        mic.disconnect();
+        host.stop();
+    }
+
+    #[test]
+    fn kick_notifies_mic_and_stops_auto_reconnect() {
+        let host = start_headless_host(CodecKind::Pcm16, None);
+        let ctrl_port = host.snapshot().control_port;
+        let mic = MicEngine::new();
+
+        mic.connect(ConnectRequest {
+            host_ip: "127.0.0.1".to_string(),
+            control_port: ctrl_port,
+            client_name: "Kicked Singer".to_string(),
+            pin: None,
+            codec: CodecKind::Pcm16,
+            test_tone: true,
+            auto_reconnect: true,
+        })
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(120));
+        let host_snap = host.snapshot();
+        assert_eq!(host_snap.clients.len(), 1);
+        let cid = host_snap.clients[0].client_id;
+
+        host.kick_client(cid);
+        thread::sleep(Duration::from_millis(350));
+
+        let mic_snap = mic.snapshot();
+        assert!(mic_snap.kicked, "expected mic to receive kick notification");
+        assert!(mic_snap.disconnect_reason.is_some());
+        assert!(!mic_snap.connected);
+        assert!(host.snapshot().clients.is_empty());
 
         mic.disconnect();
         host.stop();

@@ -345,6 +345,9 @@ pub enum ControlMessage {
     Rejected {
         reason: String,
     },
+    Kicked {
+        reason: String,
+    },
     Ping {
         client_id: u8,
         sent_us: u64,
@@ -483,6 +486,9 @@ mod tests {
             },
             ControlMessage::Rejected {
                 reason: "Invalid PIN".to_string(),
+            },
+            ControlMessage::Kicked {
+                reason: "Removed by Host".to_string(),
             },
             ControlMessage::Ping {
                 client_id: 2,
