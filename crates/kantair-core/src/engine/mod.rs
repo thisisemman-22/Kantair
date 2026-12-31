@@ -162,7 +162,7 @@ pub struct HostEngine {
     shared: Arc<Mutex<HostSharedState>>,
     running: Arc<AtomicBool>,
     out_stream: Mutex<Option<AudioOutputStream>>,
-    out_producer: Mutex<Option<ringbuf::HeapProd<f32>>>,
+    out_producer: Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>,
     mdns: Mutex<Option<MdnsAdvertiser>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -187,7 +187,7 @@ impl HostEngine {
             shared: Arc::new(Mutex::new(shared)),
             running: Arc::new(AtomicBool::new(false)),
             out_stream: Mutex::new(None),
-            out_producer: Mutex::new(None),
+            out_producer: Arc::new(Mutex::new(None)),
             mdns: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
         }
@@ -365,18 +365,25 @@ impl HostEngine {
         // Thread 3: 5 ms Real-Time Mixer + Karaoke Essentials DSP loop
         let running_mix = Arc::clone(&self.running);
         let shared_mix = Arc::clone(&self.shared);
-        let out_prod = self.out_producer.lock().unwrap().take();
+        let out_prod_slot = Arc::clone(&self.out_producer);
         threads.push(
             thread::Builder::new()
                 .name("kantair-host-mixer".to_string())
                 .spawn(move || {
-                    let mut prod = out_prod;
+                    let mut prod = out_prod_slot.lock().ok().and_then(|mut g| g.take());
                     let frame_dur = Duration::from_millis(5);
                     let mut next_tick = Instant::now() + frame_dur;
                     let mut mix_buf = [0.0f32; FRAME_SAMPLES_5MS];
                     let mut ch_buf = [0.0f32; FRAME_SAMPLES_5MS];
 
                     while running_mix.load(Ordering::Relaxed) {
+                        // Pick up a replacement output producer seamlessly if output device changed.
+                        if let Ok(mut slot) = out_prod_slot.try_lock() {
+                            if let Some(new_prod) = slot.take() {
+                                prod = Some(new_prod);
+                            }
+                        }
+
                         mix_buf.fill(0.0);
                         {
                             if let Ok(mut st) = shared_mix.lock() {
