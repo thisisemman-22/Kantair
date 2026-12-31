@@ -34,6 +34,7 @@ interface MicSnapshot {
   frameSamples5ms: number;
   defaultAudioPort: number;
   mdnsServiceType: string;
+  inputConfig: string;
 }
 
 interface DiscoveredHost {
@@ -66,6 +67,7 @@ const FALLBACK_SNAPSHOT: MicSnapshot = {
   frameSamples5ms: 240,
   defaultAudioPort: 47811,
   mdnsServiceType: '_kantair._udp.local.',
+  inputConfig: '',
 };
 
 const MIC_SETTINGS_KEY = 'kantair.mic.settings.v1';
@@ -126,7 +128,6 @@ export const App: React.FC = () => {
   const [diagLog, setDiagLog] = useState<DiagnosticEntry[]>([]);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [mdnsWarning, setMdnsWarning] = useState<string | null>(null);
-  const [nativeScanReason, setNativeScanReason] = useState<string | null>(null);
   const prevConnectedRef = useRef(false);
   const prevKickedRef = useRef(false);
   const prevErrorRef = useRef<string | null>(null);
@@ -337,40 +338,9 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleScanQr = async () => {
+  const handleScanQr = () => {
     setConnectError(null);
-    // Prefer the native Android/iOS barcode scanner plugin when available.
-    try {
-      const scanner = await import('@tauri-apps/plugin-barcode-scanner');
-      const perm = await scanner.checkPermissions();
-      if (perm !== 'granted') {
-        const requested = await scanner.requestPermissions();
-        if (requested !== 'granted') {
-          const msg = 'Camera permission denied. Allow Camera in Android Settings or enter the Host IP manually.';
-          setConnectError(msg);
-          pushToast('warning', 'Camera permission denied');
-          return;
-        }
-      }
-      const scanned = await scanner.scan({
-        windowed: false,
-        formats: [scanner.Format.QRCode],
-      });
-      if (scanned?.content) {
-        await handleConnectUri(scanned.content);
-      }
-      return;
-    } catch (nativeErr) {
-      const msg = String(nativeErr);
-      recordLog('warning', 'qr-native', `Native QR scanner error: ${msg}`);
-      // User explicitly cancelled the native camera screen — do not open fallback modal.
-      if (msg.toLowerCase().includes('cancel')) {
-        return;
-      }
-      // On desktop preview or when plugin is unsupported, fall back to browser jsQR modal.
-      setNativeScanReason(msg);
-      setShowScanner(true);
-    }
+    setShowScanner(true);
   };
 
   const handleDisconnect = () => {
@@ -806,7 +776,6 @@ export const App: React.FC = () => {
 
       {showScanner && (
         <QrScannerModal
-          nativeFallbackReason={nativeScanReason}
           onDetected={(uri) => {
             setShowScanner(false);
             void handleConnectUri(uri);
@@ -819,10 +788,11 @@ export const App: React.FC = () => {
         <DiagnosticsModal
           title="Kantair Mic"
           summary={{
-            Version: '0.2.0-beta.2',
+            Version: '0.2.0-beta.3',
             Status: snapshot.status,
             Host: snapshot.hostIp ?? 'None',
             Codec: snapshot.activeCodec,
+            InputAudio: snapshot.inputConfig || 'Not active',
             RTT: snapshot.rttMs > 0 ? `${snapshot.rttMs.toFixed(1)} ms` : '—',
             PacketsSent: snapshot.packetsSent,
             Kicked: snapshot.kicked,

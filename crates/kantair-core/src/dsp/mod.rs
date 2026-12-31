@@ -371,6 +371,66 @@ impl ChannelStrip {
     }
 }
 
+/// Zero-latency acoustic echo suppressor (double-talk safe) reducing speaker bleed
+/// picked up by phone microphones between vocal phrases without adding buffer delay.
+#[derive(Debug, Clone)]
+pub struct EchoSuppressor {
+    pub enabled: bool,
+    gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl EchoSuppressor {
+    pub fn new(sample_rate_hz: f32) -> Self {
+        let attack_coeff = (-1.0 / (sample_rate_hz * 0.008)).exp();
+        let release_coeff = (-1.0 / (sample_rate_hz * 0.060)).exp();
+        Self {
+            enabled: true,
+            gain: 1.0,
+            attack_coeff,
+            release_coeff,
+        }
+    }
+
+    /// Process a mono frame in-place given the recent speaker output RMS reference.
+    pub fn process_frame(&mut self, samples: &mut [f32], speaker_ref_rms: f32) {
+        if samples.is_empty() {
+            return;
+        }
+        let target = if !self.enabled || speaker_ref_rms <= 0.015 {
+            1.0
+        } else {
+            let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+            let mic_rms = (sum_sq / samples.len() as f32).sqrt();
+            let echo_est = speaker_ref_rms * 0.55;
+            if mic_rms <= echo_est {
+                0.08
+            } else if mic_rms < echo_est * 1.25 {
+                let t = (mic_rms - echo_est) / (echo_est * 0.25).max(1e-5);
+                0.08 + t.clamp(0.0, 1.0) * 0.92
+            } else {
+                1.0
+            }
+        };
+
+        if !self.enabled && (self.gain - 1.0).abs() < 1e-4 {
+            self.gain = 1.0;
+            return;
+        }
+
+        let coeff = if target < self.gain {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        for s in samples.iter_mut() {
+            self.gain = coeff * self.gain + (1.0 - coeff) * target;
+            *s *= self.gain;
+        }
+    }
+}
+
 /// Master vocal bus combining dry sum, parallel karaoke reverb, gain, and limiter.
 #[derive(Debug, Clone)]
 pub struct MasterBus {
@@ -385,7 +445,7 @@ impl MasterBus {
         Self {
             master_gain: 1.0,
             muted: false,
-            reverb: KaraokeReverb::new(sample_rate_hz, 0.22),
+            reverb: KaraokeReverb::new(sample_rate_hz, 0.0),
             limiter: SoftKneeLimiter::new(sample_rate_hz, -0.5),
         }
     }
@@ -471,5 +531,38 @@ mod tests {
         assert!(out_peak.is_finite());
         assert!(out_peak <= 1.0, "limiter peak exceeded 1.0: {out_peak}");
         assert!(frame.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn echo_suppressor_attenuates_bleed_and_preserves_double_talk() {
+        let sr = SAMPLE_RATE_HZ as f32;
+        let mut aec = EchoSuppressor::new(sr);
+        let mut bleed = vec![0.0f32; 240];
+        // Feed multiple frames of weak speaker bleed against a loud speaker reference (0.35 RMS).
+        for _ in 0..16 {
+            for (i, s) in bleed.iter_mut().enumerate() {
+                *s = (2.0 * PI * 440.0 * i as f32 / sr).sin() * 0.08 * core::f32::consts::SQRT_2;
+            }
+            aec.process_frame(&mut bleed, 0.35);
+        }
+        let bleed_rms = (bleed.iter().map(|s| s * s).sum::<f32>() / bleed.len() as f32).sqrt();
+        assert!(
+            bleed_rms < 0.03,
+            "expected weak speaker bleed to be attenuated below 0.03, got {bleed_rms}"
+        );
+
+        // Now simulate close-mic double-talk (0.40 RMS vocal over 0.35 RMS speaker ref).
+        let mut vocal = vec![0.0f32; 240];
+        for _ in 0..64 {
+            for (i, s) in vocal.iter_mut().enumerate() {
+                *s = (2.0 * PI * 440.0 * i as f32 / sr).sin() * 0.40 * core::f32::consts::SQRT_2;
+            }
+            aec.process_frame(&mut vocal, 0.35);
+        }
+        let vocal_rms = (vocal.iter().map(|s| s * s).sum::<f32>() / vocal.len() as f32).sqrt();
+        assert!(
+            vocal_rms > 0.35,
+            "expected strong close-mic vocal to pass above 0.35, got {vocal_rms}"
+        );
     }
 }

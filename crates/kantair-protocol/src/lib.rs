@@ -348,6 +348,9 @@ pub enum ControlMessage {
     Kicked {
         reason: String,
     },
+    SetCodec {
+        codec: CodecKind,
+    },
     Ping {
         client_id: u8,
         sent_us: u64,
@@ -489,6 +492,9 @@ mod tests {
             },
             ControlMessage::Kicked {
                 reason: "Removed by Host".to_string(),
+            },
+            ControlMessage::SetCodec {
+                codec: CodecKind::Opus,
             },
             ControlMessage::Ping {
                 client_id: 2,

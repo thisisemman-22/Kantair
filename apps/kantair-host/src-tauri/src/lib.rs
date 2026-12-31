@@ -111,6 +111,12 @@ fn set_master_params(
     Ok(())
 }
 
+#[tauri::command]
+fn set_echo_cancel(state: State<'_, HostState>, enabled: bool) -> Result<(), String> {
+    state.engine.set_echo_cancel(enabled);
+    Ok(())
+}
+
 fn shutdown_host(app: &AppHandle) {
     if let Some(state) = app.try_state::<HostState>() {
         state.engine.stop();
@@ -135,7 +141,8 @@ pub fn run() {
             set_room_pin,
             set_channel_params,
             kick_client,
-            set_master_params
+            set_master_params,
+            set_echo_cancel
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kantair Host")

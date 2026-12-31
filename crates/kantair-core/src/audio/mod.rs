@@ -1,14 +1,15 @@
 //! Cross-platform audio stream configuration, device enumeration, and lock-free `cpal` I/O.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig};
-use ringbuf::traits::{Consumer, Producer};
-use ringbuf::{HeapCons, HeapProd};
+use cpal::{BufferSize, Device, ErrorKind, SampleFormat, Stream, StreamConfig};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde::{Deserialize, Serialize};
 
-/// Callback invoked when the underlying OS audio stream encounters a runtime error
+/// Callback invoked when the underlying OS audio stream encounters a fatal runtime error
 /// (device unplugged, WASAPI invalidated, AAudio disconnected, etc.).
 pub type AudioErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -16,6 +17,10 @@ pub type AudioErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
 /// 5 ms mono frame at 48 kHz (240 samples = 480 bytes of PCM16).
 pub const FRAME_SAMPLES_5MS: usize = 240;
+/// Hard cap on Host output ring buffer (8 frames = 40 ms max physical depth).
+pub const OUTPUT_RING_SAMPLES: usize = FRAME_SAMPLES_5MS * 8;
+/// Hard cap on Mic input ring buffer (8 frames = 40 ms max physical depth).
+pub const INPUT_RING_SAMPLES: usize = FRAME_SAMPLES_5MS * 8;
 
 /// Stream format configuration passed across host/mic audio backends.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,7 +80,7 @@ fn device_name(device: &Device) -> String {
         .unwrap_or_else(|_| "Unknown Audio Device".to_string())
 }
 
-/// Enumerate active system audio output endpoints (Windows WASAPI / Android Oboe / macOS CoreAudio).
+/// Enumerate active system audio output endpoints (Windows WASAPI / Android AAudio / macOS CoreAudio).
 pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
     let host = cpal::default_host();
     let default_id = host.default_output_device().map(|d| device_id_string(&d));
@@ -149,20 +154,22 @@ fn find_input_device(device_id: Option<&str>) -> Result<Device, String> {
         .ok_or_else(|| "no default input audio device available".to_string())
 }
 
-/// Active low-latency output stream pulling mono 48 kHz `f32` samples from a lock-free ring buffer.
+/// Active low-latency output stream pulling mono 48 kHz `f32` samples from a bounded ring buffer.
 pub struct AudioOutputStream {
     _stream: Stream,
     pub device_name: String,
     pub sample_rate_hz: u32,
     pub channels: u16,
+    pub period_frames: u32,
+    pub buffer_ms: f32,
 }
 
 impl AudioOutputStream {
+    /// Open the output stream with the lowest stable buffer size and return its paired producer.
     pub fn start(
         device_id: Option<&str>,
-        consumer: HeapCons<f32>,
         on_error: AudioErrorCallback,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, HeapProd<f32>), String> {
         let device = find_output_device(device_id)?;
         let dev_name = device_name(&device);
         let supported = device
@@ -170,140 +177,74 @@ impl AudioOutputStream {
             .map_err(|e| format!("default output config failed: {e}"))?;
         let sample_format = supported.sample_format();
         let base_cfg = supported.config();
-        let channels = base_cfg.channels as usize;
         let device_rate = base_cfg.sample_rate;
 
-        let preferred_cfg = StreamConfig {
+        let fixed_cfg = StreamConfig {
             channels: base_cfg.channels,
             sample_rate: device_rate,
             buffer_size: BufferSize::Fixed(FRAME_SAMPLES_5MS as u32),
         };
-        let fallback_cfg = StreamConfig {
+        let default_cfg = StreamConfig {
             channels: base_cfg.channels,
             sample_rate: device_rate,
             buffer_size: BufferSize::Default,
         };
 
-        let err_cb = Arc::clone(&on_error);
-        let err_fn = move |err: cpal::Error| {
-            err_cb(format!("Audio output error: {err}"));
-        };
+        // Try a 5 ms fixed buffer first (WASAPI allocates minimum ~10 ms shared-mode buffer
+        // instead of 22–40 ms Default), then fall back to Default if rejected by the driver.
+        let candidates = [fixed_cfg, default_cfg];
+        let mut last_err = String::new();
 
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                return build_f32_output(
-                    &device,
-                    dev_name,
-                    device_rate,
-                    base_cfg.channels,
-                    preferred_cfg,
-                    fallback_cfg,
-                    consumer,
-                    on_error,
-                );
-            }
-            SampleFormat::I16 => {
-                build_i16_output(&device, fallback_cfg, channels, device_rate, consumer, err_fn)?
-            }
-            other => {
-                return Err(format!("unsupported output sample format: {other:?}"));
-            }
-        };
-
-        stream.play().map_err(|e| format!("output stream play failed: {e}"))?;
-        Ok(Self {
-            _stream: stream,
-            device_name: dev_name,
-            sample_rate_hz: device_rate,
-            channels: base_cfg.channels,
-        })
-    }
-}
-
-fn build_f32_output(
-    device: &Device,
-    dev_name: String,
-    device_rate: u32,
-    channels_u16: u16,
-    preferred_cfg: StreamConfig,
-    fallback_cfg: StreamConfig,
-    mut consumer: HeapCons<f32>,
-    on_error: AudioErrorCallback,
-) -> Result<AudioOutputStream, String> {
-    let channels = channels_u16 as usize;
-    let ratio = (SAMPLE_RATE_HZ as f64) / (device_rate.max(1) as f64);
-
-    let try_build = |cfg: StreamConfig, mut cons: HeapCons<f32>| {
-        let mut frac = 0.0f64;
-        let mut cur = 0.0f32;
-        let mut next = 0.0f32;
-        let err_cb = Arc::clone(&on_error);
-        device.build_output_stream(
-            cfg,
-            move |data: &mut [f32], _| {
-                for frame in data.chunks_mut(channels) {
-                    let sample = if device_rate == SAMPLE_RATE_HZ {
-                        cons.try_pop().unwrap_or(0.0)
-                    } else {
-                        while frac >= 1.0 {
-                            cur = next;
-                            next = cons.try_pop().unwrap_or(0.0);
-                            frac -= 1.0;
-                        }
-                        let out = cur + (next - cur) * (frac as f32);
-                        frac += ratio;
-                        out
-                    };
-                    for ch in frame {
-                        *ch = sample;
-                    }
+        for cfg in candidates {
+            let rb = HeapRb::<f32>::new(OUTPUT_RING_SAMPLES);
+            let (prod, cons) = rb.split();
+            let err_cb = Arc::clone(&on_error);
+            let err_fn = move |err: cpal::Error| {
+                // Transient xruns and realtime-priority denials are non-fatal for playback.
+                if matches!(err.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
+                    return;
                 }
-            },
-            move |err| {
                 err_cb(format!("Audio output error: {err}"));
-            },
-            None,
-        )
-    };
-
-    // Only keep one consumer instance: prefer default if fixed buffer fails via fallback rebuild.
-    let stream = match device.supported_output_configs() {
-        Ok(mut configs) => {
-            let supports_fixed = configs.any(|c| {
-                c.sample_format() == SampleFormat::F32
-                    && c.min_sample_rate() <= device_rate
-                    && c.max_sample_rate() >= device_rate
-                    && matches!(c.buffer_size(), cpal::SupportedBufferSize::Range { min, max } if *min <= FRAME_SAMPLES_5MS as u32 && *max >= FRAME_SAMPLES_5MS as u32)
-            });
-            let cfg = if supports_fixed {
-                preferred_cfg
-            } else {
-                fallback_cfg
             };
-            try_build(cfg, consumer)
-        }
-        Err(_) => {
-            let _ = &mut consumer;
-            try_build(fallback_cfg, consumer)
-        }
-    }
-    .map_err(|e| format!("failed to build output stream: {e}"))?;
 
-    stream
-        .play()
-        .map_err(|e| format!("output stream play failed: {e}"))?;
-    Ok(AudioOutputStream {
-        _stream: stream,
-        device_name: dev_name,
-        sample_rate_hz: device_rate,
-        channels: channels_u16,
-    })
+            let built = match sample_format {
+                SampleFormat::F32 => build_f32_output(&device, cfg, device_rate, cons, err_fn),
+                SampleFormat::I16 => build_i16_output(&device, cfg, device_rate, cons, err_fn),
+                other => return Err(format!("unsupported output sample format: {other:?}")),
+            };
+
+            match built {
+                Ok(stream) => {
+                    stream
+                        .play()
+                        .map_err(|e| format!("output stream play failed: {e}"))?;
+                    let period_frames = stream.buffer_size().unwrap_or(FRAME_SAMPLES_5MS as u32);
+                    let buffer_ms = (period_frames as f32 / device_rate.max(1) as f32) * 1000.0;
+                    return Ok((
+                        Self {
+                            _stream: stream,
+                            device_name: dev_name,
+                            sample_rate_hz: device_rate,
+                            channels: cfg.channels,
+                            period_frames,
+                            buffer_ms,
+                        },
+                        prod,
+                    ));
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+
+        Err(last_err)
+    }
 }
 
-fn build_i16_output<E>(
+fn build_f32_output<E>(
     device: &Device,
     cfg: StreamConfig,
-    channels: usize,
     device_rate: u32,
     mut consumer: HeapCons<f32>,
     err_fn: E,
@@ -311,27 +252,109 @@ fn build_i16_output<E>(
 where
     E: FnMut(cpal::Error) + Send + 'static,
 {
+    let channels = cfg.channels as usize;
     let ratio = (SAMPLE_RATE_HZ as f64) / (device_rate.max(1) as f64);
     let mut frac = 0.0f64;
     let mut cur = 0.0f32;
     let mut next = 0.0f32;
+    let mut last_sample = 0.0f32;
+    let mut xfade_rem = 0usize;
+
     device
         .build_output_stream(
             cfg,
-            move |data: &mut [i16], _| {
+            move |data: &mut [f32], _| {
+                let frames = data.len() / channels.max(1);
+                let needed = ((frames as f64) * ratio).ceil() as usize;
+                let max_keep = needed + FRAME_SAMPLES_5MS * 3;
+                let occ = consumer.occupied_len();
+                if occ > max_keep {
+                    let target = needed + FRAME_SAMPLES_5MS;
+                    let _ = consumer.skip(occ.saturating_sub(target));
+                    xfade_rem = 32;
+                }
+
                 for frame in data.chunks_mut(channels) {
-                    let sample = if device_rate == SAMPLE_RATE_HZ {
-                        consumer.try_pop().unwrap_or(0.0)
+                    let mut sample = if device_rate == SAMPLE_RATE_HZ {
+                        consumer.try_pop().unwrap_or_else(|| last_sample * 0.96)
                     } else {
                         while frac >= 1.0 {
                             cur = next;
-                            next = consumer.try_pop().unwrap_or(0.0);
+                            next = consumer.try_pop().unwrap_or_else(|| next * 0.96);
                             frac -= 1.0;
                         }
                         let out = cur + (next - cur) * (frac as f32);
                         frac += ratio;
                         out
                     };
+                    if xfade_rem > 0 {
+                        let alpha = (33 - xfade_rem) as f32 / 33.0;
+                        sample = last_sample * (1.0 - alpha) + sample * alpha;
+                        xfade_rem -= 1;
+                    }
+                    last_sample = sample;
+                    for ch in frame {
+                        *ch = sample;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| format!("failed to build f32 output stream: {e}"))
+}
+
+fn build_i16_output<E>(
+    device: &Device,
+    cfg: StreamConfig,
+    device_rate: u32,
+    mut consumer: HeapCons<f32>,
+    err_fn: E,
+) -> Result<Stream, String>
+where
+    E: FnMut(cpal::Error) + Send + 'static,
+{
+    let channels = cfg.channels as usize;
+    let ratio = (SAMPLE_RATE_HZ as f64) / (device_rate.max(1) as f64);
+    let mut frac = 0.0f64;
+    let mut cur = 0.0f32;
+    let mut next = 0.0f32;
+    let mut last_sample = 0.0f32;
+    let mut xfade_rem = 0usize;
+
+    device
+        .build_output_stream(
+            cfg,
+            move |data: &mut [i16], _| {
+                let frames = data.len() / channels.max(1);
+                let needed = ((frames as f64) * ratio).ceil() as usize;
+                let max_keep = needed + FRAME_SAMPLES_5MS * 3;
+                let occ = consumer.occupied_len();
+                if occ > max_keep {
+                    let target = needed + FRAME_SAMPLES_5MS;
+                    let _ = consumer.skip(occ.saturating_sub(target));
+                    xfade_rem = 32;
+                }
+
+                for frame in data.chunks_mut(channels) {
+                    let mut sample = if device_rate == SAMPLE_RATE_HZ {
+                        consumer.try_pop().unwrap_or_else(|| last_sample * 0.96)
+                    } else {
+                        while frac >= 1.0 {
+                            cur = next;
+                            next = consumer.try_pop().unwrap_or_else(|| next * 0.96);
+                            frac -= 1.0;
+                        }
+                        let out = cur + (next - cur) * (frac as f32);
+                        frac += ratio;
+                        out
+                    };
+                    if xfade_rem > 0 {
+                        let alpha = (33 - xfade_rem) as f32 / 33.0;
+                        sample = last_sample * (1.0 - alpha) + sample * alpha;
+                        xfade_rem -= 1;
+                    }
+                    last_sample = sample;
                     let s16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
                     for ch in frame {
                         *ch = s16;
@@ -344,105 +367,248 @@ where
         .map_err(|e| format!("failed to build i16 output stream: {e}"))
 }
 
-/// Active low-latency input stream pushing mono 48 kHz `f32` samples into a lock-free ring buffer.
+/// Active low-latency input stream pushing mono 48 kHz `f32` samples into a bounded ring buffer.
 pub struct AudioInputStream {
     _stream: Stream,
     pub device_name: String,
     pub sample_rate_hz: u32,
+    pub channels: u16,
+    low_latency_denied: Arc<AtomicBool>,
+    pub config_summary: String,
 }
 
 impl AudioInputStream {
+    pub fn low_latency(&self) -> bool {
+        !self.low_latency_denied.load(Ordering::Relaxed)
+    }
+
+    pub fn summary(&self) -> String {
+        if self.low_latency() {
+            self.config_summary.clone()
+        } else {
+            format!("{} (std)", self.config_summary)
+        }
+    }
+
+    /// Open the capture stream preferring mono 48 kHz (FastCapture path on Android AAudio)
+    /// and return its paired lock-free consumer.
     pub fn start(
         device_id: Option<&str>,
-        mut producer: HeapProd<f32>,
         on_error: AudioErrorCallback,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, HeapCons<f32>), String> {
         let device = find_input_device(device_id)?;
         let dev_name = device_name(&device);
         let supported = device
             .default_input_config()
             .map_err(|e| format!("default input config failed: {e}"))?;
-        let sample_format = supported.sample_format();
+        let default_format = supported.sample_format();
         let base_cfg = supported.config();
-        let channels = base_cfg.channels as usize;
-        let device_rate = base_cfg.sample_rate;
-        let cfg = StreamConfig {
-            channels: base_cfg.channels,
-            sample_rate: device_rate,
-            buffer_size: BufferSize::Default,
-        };
-        let ratio = (device_rate.max(1) as f64) / (SAMPLE_RATE_HZ as f64);
 
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                let mut accum = 0.0f64;
-                let err_cb = Arc::clone(&on_error);
-                device
-                    .build_input_stream(
-                        cfg,
-                        move |data: &[f32], _| {
-                            for frame in data.chunks(channels) {
-                                let sum: f32 = frame.iter().copied().sum();
-                                let mono = sum / (channels.max(1) as f32);
-                                if device_rate == SAMPLE_RATE_HZ {
-                                    let _ = producer.try_push(mono);
-                                } else {
-                                    accum += 1.0;
-                                    while accum >= ratio {
-                                        let _ = producer.try_push(mono);
-                                        accum -= ratio;
-                                    }
-                                }
-                            }
-                        },
-                        move |err| {
-                            err_cb(format!("Microphone stream error: {err}"));
-                        },
-                        None,
-                    )
-                    .map_err(|e| format!("failed to build f32 input stream: {e}"))?
-            }
-            SampleFormat::I16 => {
-                let mut accum = 0.0f64;
-                let err_cb = Arc::clone(&on_error);
-                device
-                    .build_input_stream(
-                        cfg,
-                        move |data: &[i16], _| {
-                            for frame in data.chunks(channels) {
-                                let sum: f32 = frame
-                                    .iter()
-                                    .map(|&s| (s as f32) / (i16::MAX as f32))
-                                    .sum();
-                                let mono = sum / (channels.max(1) as f32);
-                                if device_rate == SAMPLE_RATE_HZ {
-                                    let _ = producer.try_push(mono);
-                                } else {
-                                    accum += 1.0;
-                                    while accum >= ratio {
-                                        let _ = producer.try_push(mono);
-                                        accum -= ratio;
-                                    }
-                                }
-                            }
-                        },
-                        move |err| {
-                            err_cb(format!("Microphone stream error: {err}"));
-                        },
-                        None,
-                    )
-                    .map_err(|e| format!("failed to build i16 input stream: {e}"))?
-            }
-            other => return Err(format!("unsupported input sample format: {other:?}")),
-        };
+        // Android AAudio selects the FastCapture low-latency path most reliably with
+        // mono 48 kHz and BufferSize::Default (lets AAudio pick exact hardware burst size).
+        // Desktop attempts Fixed(240) first for tight capture cadence.
+        let mut candidates: Vec<(StreamConfig, SampleFormat)> = Vec::new();
+        if cfg!(target_os = "android") {
+            let mono_48k = StreamConfig {
+                channels: 1,
+                sample_rate: SAMPLE_RATE_HZ,
+                buffer_size: BufferSize::Default,
+            };
+            candidates.push((mono_48k, SampleFormat::F32));
+            candidates.push((mono_48k, SampleFormat::I16));
+            candidates.push((
+                StreamConfig {
+                    channels: base_cfg.channels,
+                    sample_rate: base_cfg.sample_rate,
+                    buffer_size: BufferSize::Default,
+                },
+                default_format,
+            ));
+        } else {
+            let mono_fixed = StreamConfig {
+                channels: 1,
+                sample_rate: SAMPLE_RATE_HZ,
+                buffer_size: BufferSize::Fixed(FRAME_SAMPLES_5MS as u32),
+            };
+            let mono_default = StreamConfig {
+                channels: 1,
+                sample_rate: SAMPLE_RATE_HZ,
+                buffer_size: BufferSize::Default,
+            };
+            candidates.push((mono_fixed, default_format));
+            candidates.push((mono_default, default_format));
+            candidates.push((
+                StreamConfig {
+                    channels: base_cfg.channels,
+                    sample_rate: base_cfg.sample_rate,
+                    buffer_size: BufferSize::Fixed(FRAME_SAMPLES_5MS as u32),
+                },
+                default_format,
+            ));
+            candidates.push((
+                StreamConfig {
+                    channels: base_cfg.channels,
+                    sample_rate: base_cfg.sample_rate,
+                    buffer_size: BufferSize::Default,
+                },
+                default_format,
+            ));
+        }
 
-        stream
-            .play()
-            .map_err(|e| format!("input stream play failed: {e}"))?;
-        Ok(Self {
-            _stream: stream,
-            device_name: dev_name,
-            sample_rate_hz: device_rate,
-        })
+        let mut last_err = String::new();
+        for (cfg, sample_format) in candidates {
+            let rb = HeapRb::<f32>::new(INPUT_RING_SAMPLES);
+            let (prod, cons) = rb.split();
+            let low_latency_denied = Arc::new(AtomicBool::new(false));
+            let denied_flag = Arc::clone(&low_latency_denied);
+            let err_cb = Arc::clone(&on_error);
+            let err_fn = move |err: cpal::Error| match err.kind() {
+                ErrorKind::Xrun => {}
+                ErrorKind::RealtimeDenied => {
+                    denied_flag.store(true, Ordering::Relaxed);
+                }
+                _ => {
+                    err_cb(format!("Microphone stream error: {err}"));
+                }
+            };
+
+            let built = match sample_format {
+                SampleFormat::F32 => build_f32_input(&device, cfg, prod, err_fn),
+                SampleFormat::I16 => build_i16_input(&device, cfg, prod, err_fn),
+                other => {
+                    last_err = format!("unsupported input sample format: {other:?}");
+                    continue;
+                }
+            };
+
+            match built {
+                Ok(stream) => {
+                    stream
+                        .play()
+                        .map_err(|e| format!("input stream play failed: {e}"))?;
+                    let fmt_str = match sample_format {
+                        SampleFormat::F32 => "f32",
+                        SampleFormat::I16 => "i16",
+                        _ => "pcm",
+                    };
+                    let ch_str = if cfg.channels == 1 { "mono" } else { "stereo" };
+                    let period = stream
+                        .buffer_size()
+                        .map(|f| format!("{f}f"))
+                        .unwrap_or_else(|_| "auto".to_string());
+                    let mode_tag = if low_latency_denied.load(Ordering::Relaxed) {
+                        "std"
+                    } else {
+                        "LL"
+                    };
+                    let config_summary = format!(
+                        "{} Hz {} {} {} [{}]",
+                        cfg.sample_rate, ch_str, fmt_str, period, mode_tag
+                    );
+                    return Ok((
+                        Self {
+                            _stream: stream,
+                            device_name: dev_name,
+                            sample_rate_hz: cfg.sample_rate,
+                            channels: cfg.channels,
+                            low_latency_denied,
+                            config_summary,
+                        },
+                        cons,
+                    ));
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+
+        Err(last_err)
     }
+}
+
+fn build_f32_input<E>(
+    device: &Device,
+    cfg: StreamConfig,
+    mut producer: HeapProd<f32>,
+    err_fn: E,
+) -> Result<Stream, String>
+where
+    E: FnMut(cpal::Error) + Send + 'static,
+{
+    let channels = cfg.channels as usize;
+    let device_rate = cfg.sample_rate;
+    let ratio = (device_rate.max(1) as f64) / (SAMPLE_RATE_HZ as f64);
+    let mut accum = 0.0f64;
+
+    device
+        .build_input_stream(
+            cfg,
+            move |data: &[f32], _| {
+                for frame in data.chunks(channels) {
+                    let mono = if channels == 1 {
+                        frame[0]
+                    } else {
+                        frame.iter().copied().sum::<f32>() / (channels.max(1) as f32)
+                    };
+                    if device_rate == SAMPLE_RATE_HZ {
+                        let _ = producer.try_push(mono);
+                    } else {
+                        accum += 1.0;
+                        while accum >= ratio {
+                            let _ = producer.try_push(mono);
+                            accum -= ratio;
+                        }
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| format!("failed to build f32 input stream: {e}"))
+}
+
+fn build_i16_input<E>(
+    device: &Device,
+    cfg: StreamConfig,
+    mut producer: HeapProd<f32>,
+    err_fn: E,
+) -> Result<Stream, String>
+where
+    E: FnMut(cpal::Error) + Send + 'static,
+{
+    let channels = cfg.channels as usize;
+    let device_rate = cfg.sample_rate;
+    let ratio = (device_rate.max(1) as f64) / (SAMPLE_RATE_HZ as f64);
+    let mut accum = 0.0f64;
+
+    device
+        .build_input_stream(
+            cfg,
+            move |data: &[i16], _| {
+                for frame in data.chunks(channels) {
+                    let mono = if channels == 1 {
+                        (frame[0] as f32) / (i16::MAX as f32)
+                    } else {
+                        let sum: f32 = frame
+                            .iter()
+                            .map(|&s| (s as f32) / (i16::MAX as f32))
+                            .sum();
+                        sum / (channels.max(1) as f32)
+                    };
+                    if device_rate == SAMPLE_RATE_HZ {
+                        let _ = producer.try_push(mono);
+                    } else {
+                        accum += 1.0;
+                        while accum >= ratio {
+                            let _ = producer.try_push(mono);
+                            accum -= ratio;
+                        }
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| format!("failed to build i16 input stream: {e}"))
 }

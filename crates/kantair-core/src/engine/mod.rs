@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,16 +17,16 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{AudioInputStream, AudioOutputStream, FRAME_SAMPLES_5MS, SAMPLE_RATE_HZ};
+use crate::audio::{
+    AudioInputStream, AudioOutputStream, FRAME_SAMPLES_5MS, INPUT_RING_SAMPLES, SAMPLE_RATE_HZ,
+};
 use crate::codec::{AudioCodec, OpusCodec, Pcm16Codec};
-use crate::dsp::{db_to_linear, ChannelStrip, MasterBus};
+use crate::dsp::{db_to_linear, ChannelStrip, EchoSuppressor, MasterBus};
 use crate::jitter::JitterBuffer;
 use crate::net::{detect_lan_ipv4, render_pairing_qr_svg, MdnsAdvertiser};
 
 const MAX_CLIENTS: u8 = 8;
 const MAX_HOST_EVENTS: usize = 12;
-const OUTPUT_RING_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 4; // 250 ms safety capacity
-const INPUT_RING_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 4;
 
 /// RAII guard requesting 1 ms timer resolution on Windows (`timeBeginPeriod(1)`),
 /// eliminating the default 15.6 ms OS sleep granularity that starves 5 ms audio frames.
@@ -97,6 +97,7 @@ pub struct ClientSnapshot {
     pub rtt_ms: f32,
     pub packets_received: u64,
     pub packets_lost: u64,
+    pub recent_loss_pct: f32,
     pub resync_count: u64,
 }
 
@@ -113,7 +114,10 @@ pub struct HostSnapshot {
     pub frame_samples_5ms: usize,
     pub active_codec: CodecKind,
     pub jitter_preset: JitterPreset,
+    pub echo_cancel: bool,
     pub output_device_name: String,
+    pub output_buffer_ms: f32,
+    pub output_ring_ms: f32,
     pub audio_error: Option<String>,
     pub network_error: Option<String>,
     pub mdns_warning: Option<String>,
@@ -135,6 +139,9 @@ struct ClientSlot {
     name: String,
     remote_ip: String,
     strip: ChannelStrip,
+    echo_suppressor: EchoSuppressor,
+    last_sample: f32,
+    was_missing: bool,
     jitter: JitterBuffer,
     opus: Option<OpusCodec>,
     gate_threshold_db: f32,
@@ -156,10 +163,18 @@ struct HostSharedState {
     audio_port: u16,
     active_codec: CodecKind,
     jitter_preset: JitterPreset,
+    echo_cancel: bool,
+    speaker_rms_hist: [f32; 40],
+    speaker_rms_idx: usize,
     pin: Option<String>,
+    cached_pairing_uri: String,
+    cached_qr_svg: String,
     master: MasterBus,
     master_peak: f32,
     output_device_name: String,
+    output_period_frames: u32,
+    output_buffer_ms: f32,
+    output_ring_ms: f32,
     audio_error: Option<String>,
     network_error: Option<String>,
     mdns_warning: Option<String>,
@@ -171,6 +186,12 @@ struct HostSharedState {
 }
 
 impl HostSharedState {
+    fn refresh_pairing_qr(&mut self) {
+        let pairing = PairingUri::new(self.host_ip, self.control_port, self.pin.clone());
+        self.cached_pairing_uri = pairing.to_uri();
+        self.cached_qr_svg = render_pairing_qr_svg(&pairing).unwrap_or_default();
+    }
+
     fn push_event(&mut self, kind: &str, message: impl Into<String>) {
         let id = self.next_event_id;
         self.next_event_id += 1;
@@ -235,16 +256,24 @@ pub struct HostEngine {
 
 impl HostEngine {
     pub fn new(host_ip: IpAddr, control_port: u16, audio_port: u16) -> Self {
-        let shared = HostSharedState {
+        let mut shared = HostSharedState {
             host_ip,
             control_port,
             audio_port,
             active_codec: CodecKind::Pcm16,
             jitter_preset: JitterPreset::Balanced,
+            echo_cancel: true,
+            speaker_rms_hist: [0.0; 40],
+            speaker_rms_idx: 0,
             pin: None,
+            cached_pairing_uri: String::new(),
+            cached_qr_svg: String::new(),
             master: MasterBus::new(SAMPLE_RATE_HZ as f32),
             master_peak: 0.0,
             output_device_name: "Not started".to_string(),
+            output_period_frames: FRAME_SAMPLES_5MS as u32,
+            output_buffer_ms: 0.0,
+            output_ring_ms: 0.0,
             audio_error: None,
             network_error: None,
             mdns_warning: None,
@@ -254,6 +283,7 @@ impl HostEngine {
             next_client_id: 1,
             origin: Instant::now(),
         };
+        shared.refresh_pairing_qr();
         Self {
             shared: Arc::new(Mutex::new(shared)),
             running: Arc::new(AtomicBool::new(false)),
@@ -339,11 +369,10 @@ impl HostEngine {
             st.control_port = actual_ctrl_port;
             st.audio_port = actual_audio_port;
             st.network_error = None;
+            st.refresh_pairing_qr();
         }
 
         if cfg.enable_audio_output {
-            let rb = HeapRb::<f32>::new(OUTPUT_RING_SAMPLES);
-            let (prod, cons) = rb.split();
             let shared_err = Arc::clone(&self.shared);
             let on_err = Arc::new(move |err: String| {
                 if let Ok(mut st) = shared_err.lock() {
@@ -351,10 +380,13 @@ impl HostEngine {
                     st.push_event("error", err);
                 }
             });
-            match AudioOutputStream::start(cfg.output_device_id.as_deref(), cons, on_err) {
-                Ok(stream) => {
+            match AudioOutputStream::start(cfg.output_device_id.as_deref(), on_err) {
+                Ok((stream, prod)) => {
                     if let Ok(mut st) = self.shared.lock() {
                         st.output_device_name = stream.device_name.clone();
+                        st.output_period_frames = stream.period_frames;
+                        st.output_buffer_ms = stream.buffer_ms;
+                        st.output_ring_ms = 0.0;
                         st.audio_error = None;
                     }
                     *self.out_stream.lock().unwrap() = Some(stream);
@@ -363,6 +395,7 @@ impl HostEngine {
                 Err(err) => {
                     if let Ok(mut st) = self.shared.lock() {
                         st.output_device_name = "Unavailable".to_string();
+                        st.output_buffer_ms = 0.0;
                         st.audio_error = Some(err.clone());
                         st.push_event("error", format!("Audio output failed: {err}"));
                     }
@@ -371,6 +404,7 @@ impl HostEngine {
         } else {
             let mut st = self.shared.lock().unwrap();
             st.output_device_name = "Headless Mixer".to_string();
+            st.output_buffer_ms = 0.0;
             st.audio_error = None;
         }
 
@@ -543,18 +577,53 @@ impl HostEngine {
                                     }
 
                                     let active_codec = st.active_codec;
+                                    let mut speaker_ref_rms = 0.0f32;
+                                    let hist_len = st.speaker_rms_hist.len();
+                                    let write_idx = st.speaker_rms_idx;
+                                    for d in 4..=32 {
+                                        let idx = (write_idx + hist_len - d) % hist_len;
+                                        let v = st.speaker_rms_hist[idx];
+                                        if v > speaker_ref_rms {
+                                            speaker_ref_rms = v;
+                                        }
+                                    }
                                     for slot in st.clients.values_mut() {
                                         let delivered = slot.jitter.pop(&mut ch_buf);
                                         if slot.remote_muted {
                                             ch_buf.fill(0.0);
-                                        } else if !delivered
-                                            && slot.packets_received > 0
-                                            && active_codec == CodecKind::Opus
-                                        {
-                                            if let Some(opus) = slot.opus.as_mut() {
-                                                let _ = opus.decode_plc(&mut ch_buf);
+                                            slot.last_sample = 0.0;
+                                            slot.was_missing = false;
+                                        } else if !delivered {
+                                            if slot.packets_received > 0
+                                                && active_codec == CodecKind::Opus
+                                                && slot.opus.is_some()
+                                            {
+                                                if let Some(opus) = slot.opus.as_mut() {
+                                                    let _ = opus.decode_plc(&mut ch_buf);
+                                                }
+                                            } else {
+                                                // Smooth fade-down to prevent hard-cut clicks/crackles on PCM loss.
+                                                let fade = 48usize.min(ch_buf.len());
+                                                for (i, sample) in ch_buf[..fade].iter_mut().enumerate() {
+                                                    *sample = slot.last_sample
+                                                        * (1.0 - (i as f32 + 1.0) / (fade as f32));
+                                                }
+                                                ch_buf[fade..].fill(0.0);
                                             }
+                                            slot.was_missing = true;
+                                            slot.last_sample = *ch_buf.last().unwrap_or(&0.0);
+                                        } else {
+                                            if slot.was_missing {
+                                                let fade = 24usize.min(ch_buf.len());
+                                                for (i, sample) in ch_buf[..fade].iter_mut().enumerate() {
+                                                    let a = (i as f32 + 1.0) / (fade as f32 + 1.0);
+                                                    *sample = slot.last_sample * (1.0 - a) + *sample * a;
+                                                }
+                                                slot.was_missing = false;
+                                            }
+                                            slot.last_sample = *ch_buf.last().unwrap_or(&0.0);
                                         }
+                                        slot.echo_suppressor.process_frame(&mut ch_buf, speaker_ref_rms);
                                         let meter = slot.strip.process_frame(&mut ch_buf);
                                         slot.peak = meter.peak;
                                         slot.rms = meter.rms;
@@ -564,26 +633,44 @@ impl HostEngine {
                                         }
 
                                         let jstats = slot.jitter.stats();
-                                        let total = slot.packets_received + jstats.concealed_missing + jstats.dropped_late;
-                                        if total >= 200 {
-                                            let lost = jstats.concealed_missing + jstats.dropped_late;
-                                            let ratio = (lost as f32) / (total as f32);
+                                        if slot.packets_received >= 100 && jstats.recent_loss_pct >= 8.0 {
                                             let due = slot
                                                 .last_loss_warn
                                                 .map(|t| now.duration_since(t) >= Duration::from_secs(20))
                                                 .unwrap_or(true);
-                                            if ratio > 0.10 && due {
+                                            if due {
                                                 slot.last_loss_warn = Some(now);
                                                 loss_warnings.push(format!(
                                                     "High packet loss on {} ({:.0}%). Try Opus or Party Wi-Fi.",
                                                     slot.name,
-                                                    ratio * 100.0
+                                                    jstats.recent_loss_pct
                                                 ));
                                             }
                                         }
                                     }
                                     let peak = st.master.process_frame(&mut mix_buf);
                                     st.master_peak = peak;
+                                    let mix_rms = (mix_buf.iter().map(|s| s * s).sum::<f32>()
+                                        / mix_buf.len().max(1) as f32)
+                                        .sqrt();
+                                    let hist_idx = st.speaker_rms_idx;
+                                    st.speaker_rms_hist[hist_idx] = mix_rms;
+                                    st.speaker_rms_idx = (hist_idx + 1) % st.speaker_rms_hist.len();
+                                    let target_ring_samples = if st.clients.is_empty() {
+                                        (st.output_period_frames as usize).max(FRAME_SAMPLES_5MS * 2)
+                                    } else {
+                                        (st.output_period_frames as usize * 2
+                                            + FRAME_SAMPLES_5MS * 2)
+                                            .clamp(FRAME_SAMPLES_5MS * 4, FRAME_SAMPLES_5MS * 6)
+                                    };
+                                    if let Some(p) = prod.as_mut() {
+                                        let occ = p.occupied_len();
+                                        st.output_ring_ms =
+                                            (occ as f32 / SAMPLE_RATE_HZ as f32) * 1000.0;
+                                        if occ < target_ring_samples {
+                                            let _ = p.push_slice(&mix_buf);
+                                        }
+                                    }
                                     for name in timed_out {
                                         st.push_event("warning", format!("{name} timed out and disconnected"));
                                     }
@@ -591,10 +678,6 @@ impl HostEngine {
                                         st.push_event("warning", msg);
                                     }
                                 }
-                            }
-
-                            if let Some(p) = prod.as_mut() {
-                                let _ = p.push_slice(&mix_buf);
                             }
 
                             next_tick += frame_dur;
@@ -632,8 +715,6 @@ impl HostEngine {
     }
 
     pub fn set_output_device(&self, device_id: Option<String>) -> Result<(), String> {
-        let rb = HeapRb::<f32>::new(OUTPUT_RING_SAMPLES);
-        let (prod, cons) = rb.split();
         let shared_err = Arc::clone(&self.shared);
         let on_err = Arc::new(move |err: String| {
             if let Ok(mut st) = shared_err.lock() {
@@ -641,7 +722,7 @@ impl HostEngine {
                 st.push_event("error", err);
             }
         });
-        let stream = AudioOutputStream::start(device_id.as_deref(), cons, on_err).map_err(|err| {
+        let (stream, prod) = AudioOutputStream::start(device_id.as_deref(), on_err).map_err(|err| {
             if let Ok(mut st) = self.shared.lock() {
                 st.audio_error = Some(err.clone());
                 st.push_event("error", err.clone());
@@ -649,10 +730,15 @@ impl HostEngine {
             err
         })?;
         let name = stream.device_name.clone();
+        let period_frames = stream.period_frames;
+        let buffer_ms = stream.buffer_ms;
         *self.out_stream.lock().unwrap() = Some(stream);
         *self.out_producer.lock().unwrap() = Some(prod);
         if let Ok(mut st) = self.shared.lock() {
             st.output_device_name = name.clone();
+            st.output_period_frames = period_frames;
+            st.output_buffer_ms = buffer_ms;
+            st.output_ring_ms = 0.0;
             st.audio_error = None;
             st.push_event("info", format!("Output switched to {name}"));
         }
@@ -662,6 +748,9 @@ impl HostEngine {
     pub fn set_codec(&self, codec: CodecKind) {
         if let Ok(mut st) = self.shared.lock() {
             st.active_codec = codec;
+            for slot in st.clients.values() {
+                let _ = slot.ctrl_tx.send(ControlMessage::SetCodec { codec });
+            }
         }
     }
 
@@ -688,6 +777,7 @@ impl HostEngine {
         };
         if let Ok(mut st) = self.shared.lock() {
             st.pin = normalized.clone();
+            st.refresh_pairing_qr();
         }
         Ok(normalized)
     }
@@ -730,11 +820,19 @@ impl HostEngine {
         }
     }
 
+    pub fn set_echo_cancel(&self, enabled: bool) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.echo_cancel = enabled;
+            for slot in st.clients.values_mut() {
+                slot.echo_suppressor.enabled = enabled;
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> HostSnapshot {
         let st = self.shared.lock().unwrap();
-        let pairing = PairingUri::new(st.host_ip, st.control_port, st.pin.clone());
-        let pairing_uri = pairing.to_uri();
-        let qr_svg = render_pairing_qr_svg(&pairing).unwrap_or_default();
+        let pairing_uri = st.cached_pairing_uri.clone();
+        let qr_svg = st.cached_qr_svg.clone();
 
         let mut clients: Vec<ClientSnapshot> = st
             .clients
@@ -756,6 +854,7 @@ impl HostEngine {
                     rtt_ms: c.rtt_ms,
                     packets_received: c.packets_received,
                     packets_lost: jstats.concealed_missing + jstats.dropped_late,
+                    recent_loss_pct: jstats.recent_loss_pct,
                     resync_count: jstats.resync_count,
                 }
             })
@@ -772,7 +871,10 @@ impl HostEngine {
             frame_samples_5ms: FRAME_SAMPLES_5MS,
             active_codec: st.active_codec,
             jitter_preset: st.jitter_preset,
+            echo_cancel: st.echo_cancel,
             output_device_name: st.output_device_name.clone(),
+            output_buffer_ms: st.output_buffer_ms,
+            output_ring_ms: st.output_ring_ms,
             audio_error: st.audio_error.clone(),
             network_error: st.network_error.clone(),
             mdns_warning: st.mdns_warning.clone(),
@@ -956,6 +1058,13 @@ fn register_slot(
         name: display_name.clone(),
         remote_ip: addr.ip().to_string(),
         strip: ChannelStrip::new(SAMPLE_RATE_HZ as f32),
+        echo_suppressor: {
+            let mut aec = EchoSuppressor::new(SAMPLE_RATE_HZ as f32);
+            aec.enabled = st.echo_cancel;
+            aec
+        },
+        last_sample: 0.0,
+        was_missing: false,
         jitter: JitterBuffer::new(16, FRAME_SAMPLES_5MS, st.jitter_preset.target_frames()),
         opus: None,
         gate_threshold_db: -42.0,
@@ -1025,6 +1134,7 @@ pub struct MicSnapshot {
     pub frame_samples_5ms: usize,
     pub default_audio_port: u16,
     pub mdns_service_type: String,
+    pub input_config: String,
 }
 
 struct MicSharedState {
@@ -1044,6 +1154,7 @@ struct MicSharedState {
     rtt_ms: f32,
     packets_sent: u64,
     auto_reconnect: bool,
+    input_config: String,
     dirty_update: bool,
 }
 
@@ -1081,6 +1192,7 @@ impl MicEngine {
                 rtt_ms: 0.0,
                 packets_sent: 0,
                 auto_reconnect: true,
+                input_config: String::new(),
                 dirty_update: false,
             })),
             running: Arc::new(AtomicBool::new(false)),
@@ -1145,25 +1257,35 @@ impl MicEngine {
             .map_err(|e| format!("udp connect {audio_addr}: {e}"))?;
 
         // Set up audio capture (or synthetic tone for headless loopback tests).
-        let rb = HeapRb::<f32>::new(INPUT_RING_SAMPLES);
-        let (prod, mut cons) = rb.split();
         let mut audio_warning: Option<String> = None;
-        if !req.test_tone {
+        let input_config_str: String;
+        let mut cons = if req.test_tone {
+            input_config_str = "48000 Hz mono f32 [test]".to_string();
+            let rb = HeapRb::<f32>::new(INPUT_RING_SAMPLES);
+            let (_prod, c) = rb.split();
+            c
+        } else {
             let shared_err = Arc::clone(&self.shared);
             let on_err = Arc::new(move |err: String| {
                 if let Ok(mut st) = shared_err.lock() {
                     st.error = Some(err);
                 }
             });
-            match AudioInputStream::start(None, prod, on_err) {
-                Ok(stream) => {
+            match AudioInputStream::start(None, on_err) {
+                Ok((stream, c)) => {
+                    input_config_str = stream.summary();
                     *self.in_stream.lock().unwrap() = Some(stream);
+                    c
                 }
                 Err(err) => {
                     audio_warning = Some(err);
+                    input_config_str = "Unavailable".to_string();
+                    let rb = HeapRb::<f32>::new(INPUT_RING_SAMPLES);
+                    let (_prod, c) = rb.split();
+                    c
                 }
             }
-        }
+        };
 
         {
             let mut st = self.shared.lock().unwrap();
@@ -1180,6 +1302,7 @@ impl MicEngine {
             st.host_ip = Some(target_ip.to_string());
             st.client_id = Some(client_id);
             st.active_codec = active_codec;
+            st.input_config = input_config_str;
             st.rtt_ms = 0.0;
             st.packets_sent = 0;
             st.auto_reconnect = req.auto_reconnect;
@@ -1188,13 +1311,15 @@ impl MicEngine {
 
         let mut threads = self.threads.lock().unwrap();
         let origin = Instant::now();
-        let shared_client_id = Arc::new(std::sync::atomic::AtomicU8::new(client_id));
+        let shared_client_id = Arc::new(AtomicU8::new(client_id));
+        let shared_codec = Arc::new(AtomicU8::new(active_codec as u8));
         let shared_audio_addr = Arc::new(Mutex::new(audio_addr));
 
-        // Thread 1: Control Ping / ClientUpdate / Auto-Reconnect loop
+        // Thread 1: Control Ping / ClientUpdate / Live SetCodec / Auto-Reconnect loop
         let running_ctrl = Arc::clone(&self.running);
         let shared_ctrl = Arc::clone(&self.shared);
         let ctrl_client_id = Arc::clone(&shared_client_id);
+        let ctrl_codec = Arc::clone(&shared_codec);
         let ctrl_audio_addr = Arc::clone(&shared_audio_addr);
         let reconnect_name = req.client_name.clone();
         let reconnect_pin = req.pin.clone();
@@ -1221,7 +1346,7 @@ impl MicEngine {
                                 if !auto_reconnect || !running_ctrl.load(Ordering::Relaxed) {
                                     break 'outer;
                                 }
-                                if let Some((new_tcp, new_reader, new_cid, new_audio_port)) =
+                                if let Some((new_tcp, new_reader, new_cid, new_audio_port, new_codec)) =
                                     attempt_reconnect(
                                         ctrl_addr,
                                         &reconnect_name,
@@ -1235,6 +1360,7 @@ impl MicEngine {
                                     reader = new_reader;
                                     current_cid = new_cid;
                                     ctrl_client_id.store(new_cid, Ordering::SeqCst);
+                                    ctrl_codec.store(new_codec as u8, Ordering::SeqCst);
                                     if let Ok(mut addr_g) = ctrl_audio_addr.lock() {
                                         *addr_g = SocketAddr::new(target_ip, new_audio_port);
                                     }
@@ -1276,7 +1402,7 @@ impl MicEngine {
                                 if !auto_reconnect || !running_ctrl.load(Ordering::Relaxed) {
                                     break 'outer;
                                 }
-                                if let Some((new_tcp, new_reader, new_cid, new_audio_port)) =
+                                if let Some((new_tcp, new_reader, new_cid, new_audio_port, new_codec)) =
                                     attempt_reconnect(
                                         ctrl_addr,
                                         &reconnect_name,
@@ -1290,6 +1416,7 @@ impl MicEngine {
                                     reader = new_reader;
                                     current_cid = new_cid;
                                     ctrl_client_id.store(new_cid, Ordering::SeqCst);
+                                    ctrl_codec.store(new_codec as u8, Ordering::SeqCst);
                                     if let Ok(mut addr_g) = ctrl_audio_addr.lock() {
                                         *addr_g = SocketAddr::new(target_ip, new_audio_port);
                                     }
@@ -1315,6 +1442,12 @@ impl MicEngine {
                                             }
                                         };
                                         let _ = write_control_msg(&mut tcp, &sync_msg);
+                                    }
+                                    Ok(ControlMessage::SetCodec { codec }) => {
+                                        ctrl_codec.store(codec as u8, Ordering::SeqCst);
+                                        if let Ok(mut st) = shared_ctrl.lock() {
+                                            st.active_codec = codec;
+                                        }
                                     }
                                     Ok(ControlMessage::Kicked { reason }) => {
                                         if let Ok(mut st) = shared_ctrl.lock() {
@@ -1356,6 +1489,7 @@ impl MicEngine {
         let running_tx = Arc::clone(&self.running);
         let shared_tx = Arc::clone(&self.shared);
         let tx_client_id = Arc::clone(&shared_client_id);
+        let tx_codec = Arc::clone(&shared_codec);
         let tx_audio_addr = Arc::clone(&shared_audio_addr);
         let test_tone = req.test_tone;
         threads.push(
@@ -1402,7 +1536,7 @@ impl MicEngine {
                                 }
                                 thread::sleep(Duration::from_millis(1));
                             }
-                            // Drop oldest excess if queue built past 20 ms so live latency stays low.
+                            // Keep queue under 20 ms without slicing normal 2–3 frame capture bursts.
                             while cons.occupied_len() > FRAME_SAMPLES_5MS * 4 {
                                 let _ = cons.skip(FRAME_SAMPLES_5MS);
                             }
@@ -1436,7 +1570,15 @@ impl MicEngine {
                             }
                         }
 
-                        let codec_used = if active_codec == CodecKind::Opus && opus_enc.is_some() {
+                        let desired_codec = if tx_codec.load(Ordering::Relaxed) == CodecKind::Opus as u8 {
+                            if opus_enc.is_none() {
+                                opus_enc = OpusCodec::new(SAMPLE_RATE_HZ, FRAME_SAMPLES_5MS).ok();
+                            }
+                            CodecKind::Opus
+                        } else {
+                            CodecKind::Pcm16
+                        };
+                        let codec_used = if desired_codec == CodecKind::Opus && opus_enc.is_some() {
                             CodecKind::Opus
                         } else {
                             CodecKind::Pcm16
@@ -1574,6 +1716,7 @@ impl MicEngine {
             frame_samples_5ms: FRAME_SAMPLES_5MS,
             default_audio_port: DEFAULT_AUDIO_PORT,
             mdns_service_type: MDNS_SERVICE_TYPE.to_string(),
+            input_config: st.input_config.clone(),
         }
     }
 }
@@ -1591,7 +1734,7 @@ fn attempt_reconnect(
     codec: CodecKind,
     running: &Arc<AtomicBool>,
     shared: &Arc<Mutex<MicSharedState>>,
-) -> Option<(TcpStream, BufReader<TcpStream>, u8, u16)> {
+) -> Option<(TcpStream, BufReader<TcpStream>, u8, u16, CodecKind)> {
     if let Ok(mut st) = shared.lock() {
         st.connected = false;
         st.reconnect_attempt = 0;
@@ -1674,7 +1817,7 @@ fn attempt_reconnect(
                     st.active_codec = active_codec;
                     st.dirty_update = true;
                 }
-                return Some((tcp, reader, client_id, audio_port));
+                return Some((tcp, reader, client_id, audio_port, active_codec));
             }
             Ok(ControlMessage::Rejected { reason }) => {
                 if let Ok(mut st) = shared.lock() {
@@ -1816,6 +1959,36 @@ mod tests {
         assert!(mic_snap.disconnect_reason.is_some());
         assert!(!mic_snap.connected);
         assert!(host.snapshot().clients.is_empty());
+
+        mic.disconnect();
+        host.stop();
+    }
+
+    #[test]
+    fn live_codec_switch_updates_connected_mic() {
+        let host = start_headless_host(CodecKind::Pcm16, None);
+        let ctrl_port = host.snapshot().control_port;
+        let mic = MicEngine::new();
+
+        mic.connect(ConnectRequest {
+            host_ip: "127.0.0.1".to_string(),
+            control_port: ctrl_port,
+            client_name: "Codec Switcher".to_string(),
+            pin: None,
+            codec: CodecKind::Pcm16,
+            test_tone: true,
+            auto_reconnect: false,
+        })
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(mic.snapshot().active_codec, CodecKind::Pcm16);
+
+        host.set_codec(CodecKind::Opus);
+        thread::sleep(Duration::from_millis(280));
+
+        assert_eq!(mic.snapshot().active_codec, CodecKind::Opus);
+        assert!(host.snapshot().master_peak > 0.01, "expected audio after live switch to Opus");
 
         mic.disconnect();
         host.stop();

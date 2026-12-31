@@ -35,6 +35,7 @@ interface ClientSnapshot {
   rttMs: number;
   packetsReceived: number;
   packetsLost: number;
+  recentLossPct: number;
   resyncCount: number;
 }
 
@@ -54,7 +55,10 @@ interface HostSnapshot {
   frameSamples5ms: number;
   activeCodec: 'pcm16' | 'opus';
   jitterPreset: 'ultraLow' | 'balanced' | 'partyWifi';
+  echoCancel: boolean;
   outputDeviceName: string;
+  outputBufferMs: number;
+  outputRingMs: number;
   audioError: string | null;
   networkError: string | null;
   mdnsWarning: string | null;
@@ -83,7 +87,10 @@ const FALLBACK_SNAPSHOT: HostSnapshot = {
   frameSamples5ms: 240,
   activeCodec: 'pcm16',
   jitterPreset: 'balanced',
+  echoCancel: true,
   outputDeviceName: 'Preview (no Tauri runtime)',
+  outputBufferMs: 0,
+  outputRingMs: 0,
   audioError: null,
   networkError: null,
   mdnsWarning: null,
@@ -92,7 +99,7 @@ const FALLBACK_SNAPSHOT: HostSnapshot = {
   pairingUri: 'kantair://join?ip=127.0.0.1&port=47810',
   qrSvg: '',
   masterGain: 1,
-  reverbWet: 0.22,
+  reverbWet: 0,
   masterMuted: false,
   masterPeak: 0,
   limiterGr: 1,
@@ -109,6 +116,7 @@ interface SavedHostSettings {
   jitterPreset?: 'ultraLow' | 'balanced' | 'partyWifi';
   reverbWet?: number;
   masterGain?: number;
+  echoCancel?: boolean;
 }
 
 function loadHostSettings(): SavedHostSettings {
@@ -144,8 +152,7 @@ function parseYouTubeEmbedUrl(raw: string): string | null {
 }
 
 function lossPercent(client: ClientSnapshot): number {
-  const total = client.packetsReceived + client.packetsLost;
-  return total > 0 ? (client.packetsLost / total) * 100 : 0;
+  return Number.isFinite(client.recentLossPct) ? client.recentLossPct : 0;
 }
 
 function rttToneClass(rttMs: number): string {
@@ -240,6 +247,7 @@ export const App: React.FC = () => {
         jitterPreset: snapshot.jitterPreset,
         reverbWet: snapshot.reverbWet,
         masterGain: snapshot.masterGain,
+        echoCancel: snapshot.echoCancel,
       };
       window.localStorage.setItem(HOST_SETTINGS_KEY, JSON.stringify(payload));
     } catch {
@@ -252,6 +260,7 @@ export const App: React.FC = () => {
     snapshot.jitterPreset,
     snapshot.reverbWet,
     snapshot.masterGain,
+    snapshot.echoCancel,
   ]);
 
   useEffect(() => {
@@ -286,9 +295,12 @@ export const App: React.FC = () => {
     if (typeof initial.reverbWet === 'number' || typeof initial.masterGain === 'number') {
       invoke('set_master_params', {
         masterGain: initial.masterGain ?? 1,
-        reverbWet: initial.reverbWet ?? 0.22,
+        reverbWet: initial.reverbWet ?? 0,
         muted: false,
       }).catch(() => {});
+    }
+    if (typeof initial.echoCancel === 'boolean') {
+      invoke('set_echo_cancel', { enabled: initial.echoCancel }).catch(() => {});
     }
   }, [initial]);
 
@@ -340,7 +352,7 @@ export const App: React.FC = () => {
 
   const activeDevice = devices.find((d) => d.id === selectedDeviceId);
   const highLossClient = snapshot.clients.find(
-    (c) => c.packetsReceived + c.packetsLost >= 120 && lossPercent(c) >= 8,
+    (c) => c.packetsReceived >= 100 && lossPercent(c) >= 8,
   );
   const qrDataUri = useMemo(() => {
     if (!snapshot.qrSvg) return '';
@@ -398,6 +410,18 @@ export const App: React.FC = () => {
   const handleMasterChange = (masterGain: number, reverbWet: number, muted: boolean) => {
     setSnapshot((prev) => ({ ...prev, masterGain, reverbWet, masterMuted: muted }));
     invoke('set_master_params', { masterGain, reverbWet, muted }).catch(() => {});
+  };
+
+  const handleToggleEchoCancel = () => {
+    const next = !snapshot.echoCancel;
+    setSnapshot((prev) => ({ ...prev, echoCancel: next }));
+    invoke('set_echo_cancel', { enabled: next })
+      .then(() => {
+        pushToast('info', next ? 'Echo suppression enabled' : 'Echo suppression disabled');
+      })
+      .catch((err) => {
+        pushToast('error', `Could not update echo suppression: ${String(err)}`);
+      });
   };
 
   const handleChannelChange = (
@@ -994,6 +1018,14 @@ export const App: React.FC = () => {
 
         <button
           type="button"
+          className={`glass-button ${snapshot.echoCancel ? 'glass-button--accent' : ''}`}
+          onClick={handleToggleEchoCancel}
+        >
+          Echo Cancel: {snapshot.echoCancel ? 'On' : 'Off'}
+        </button>
+
+        <button
+          type="button"
           className={`glass-button ${snapshot.masterMuted ? 'glass-button--accent' : ''}`}
           onClick={() =>
             handleMasterChange(snapshot.masterGain, snapshot.reverbWet, !snapshot.masterMuted)
@@ -1059,12 +1091,15 @@ export const App: React.FC = () => {
         <DiagnosticsModal
           title="Kantair Host"
           summary={{
-            Version: '0.2.0-beta.2',
+            Version: '0.2.0-beta.3',
             Running: snapshot.running,
             Address: `${snapshot.hostIp}:${snapshot.audioPort}`,
             Codec: snapshot.activeCodec,
             Buffer: snapshot.jitterPreset,
+            EchoCancel: snapshot.echoCancel,
             Output: snapshot.outputDeviceName,
+            OutputBuffer: `${snapshot.outputBufferMs.toFixed(1)} ms`,
+            OutputRing: `${snapshot.outputRingMs.toFixed(1)} ms`,
             Clients: snapshot.clients.length,
             Resyncs: snapshot.clients.reduce((sum, c) => sum + (c.resyncCount ?? 0), 0),
           }}
