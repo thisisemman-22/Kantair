@@ -1,0 +1,1224 @@
+//! Real-time `HostEngine` (multi-mic UDP mixer + DSP + WASAPI/output) and `MicEngine` (capture + UDP TX).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use kantair_protocol::{
+    decode_packet, encode_packet, AudioPacketHeader, CodecKind, ControlMessage, PacketFlags,
+    PairingUri, DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT, MAX_PACKET_LEN, MDNS_SERVICE_TYPE,
+};
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::HeapRb;
+use serde::{Deserialize, Serialize};
+
+use crate::audio::{AudioInputStream, AudioOutputStream, FRAME_SAMPLES_5MS, SAMPLE_RATE_HZ};
+use crate::codec::{AudioCodec, OpusCodec, Pcm16Codec};
+use crate::dsp::{db_to_linear, ChannelStrip, MasterBus};
+use crate::jitter::JitterBuffer;
+use crate::net::{detect_lan_ipv4, render_pairing_qr_svg, MdnsAdvertiser};
+
+const MAX_CLIENTS: u8 = 8;
+const OUTPUT_RING_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 4; // 250 ms safety capacity
+const INPUT_RING_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 4;
+
+fn now_us(origin: Instant) -> u64 {
+    origin.elapsed().as_micros() as u64
+}
+
+fn write_control_msg(stream: &mut TcpStream, msg: &ControlMessage) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(msg).unwrap_or_default();
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+/// Snapshot of one connected microphone channel for the Host UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSnapshot {
+    pub client_id: u8,
+    pub name: String,
+    pub remote_ip: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub remote_muted: bool,
+    pub ptt_mode: bool,
+    pub gate_threshold_db: f32,
+    pub gate_open: bool,
+    pub peak: f32,
+    pub rms: f32,
+    pub rtt_ms: f32,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+}
+
+/// Complete Host runtime state snapshot polled by the Host UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSnapshot {
+    pub running: bool,
+    pub host_ip: String,
+    pub control_port: u16,
+    pub audio_port: u16,
+    pub mdns_service_type: String,
+    pub sample_rate_hz: u32,
+    pub frame_samples_5ms: usize,
+    pub active_codec: CodecKind,
+    pub output_device_name: String,
+    pub audio_error: Option<String>,
+    pub pin_enabled: bool,
+    pub pin: Option<String>,
+    pub pairing_uri: String,
+    pub qr_svg: String,
+    pub master_gain: f32,
+    pub reverb_wet: f32,
+    pub master_muted: bool,
+    pub master_peak: f32,
+    pub limiter_gr: f32,
+    pub clients: Vec<ClientSnapshot>,
+}
+
+struct ClientSlot {
+    client_id: u8,
+    name: String,
+    remote_ip: String,
+    strip: ChannelStrip,
+    jitter: JitterBuffer,
+    opus: Option<OpusCodec>,
+    gate_threshold_db: f32,
+    remote_muted: bool,
+    ptt_mode: bool,
+    peak: f32,
+    rms: f32,
+    gate_open: bool,
+    rtt_ms: f32,
+    packets_received: u64,
+    last_seen: Instant,
+}
+
+struct HostSharedState {
+    host_ip: IpAddr,
+    control_port: u16,
+    audio_port: u16,
+    active_codec: CodecKind,
+    pin: Option<String>,
+    master: MasterBus,
+    master_peak: f32,
+    output_device_name: String,
+    audio_error: Option<String>,
+    clients: HashMap<u8, ClientSlot>,
+    next_client_id: u8,
+    origin: Instant,
+}
+
+impl HostSharedState {
+    fn alloc_client_id(&mut self) -> Option<u8> {
+        for _ in 0..MAX_CLIENTS {
+            let id = self.next_client_id;
+            self.next_client_id = if self.next_client_id >= MAX_CLIENTS {
+                1
+            } else {
+                self.next_client_id + 1
+            };
+            if !self.clients.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
+/// Configuration options for starting a `HostEngine`.
+#[derive(Debug, Clone)]
+pub struct HostStartConfig {
+    pub display_name: String,
+    pub control_port: u16,
+    pub audio_port: u16,
+    pub output_device_id: Option<String>,
+    pub enable_audio_output: bool,
+    pub enable_mdns: bool,
+}
+
+impl Default for HostStartConfig {
+    fn default() -> Self {
+        Self {
+            display_name: "Kantair Host".to_string(),
+            control_port: DEFAULT_CONTROL_PORT,
+            audio_port: DEFAULT_AUDIO_PORT,
+            output_device_id: None,
+            enable_audio_output: true,
+            enable_mdns: true,
+        }
+    }
+}
+
+/// Multi-mic Kantair Host mixing & networking engine.
+pub struct HostEngine {
+    shared: Arc<Mutex<HostSharedState>>,
+    running: Arc<AtomicBool>,
+    out_stream: Mutex<Option<AudioOutputStream>>,
+    out_producer: Mutex<Option<ringbuf::HeapProd<f32>>>,
+    mdns: Mutex<Option<MdnsAdvertiser>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl HostEngine {
+    pub fn new(host_ip: IpAddr, control_port: u16, audio_port: u16) -> Self {
+        let shared = HostSharedState {
+            host_ip,
+            control_port,
+            audio_port,
+            active_codec: CodecKind::Pcm16,
+            pin: None,
+            master: MasterBus::new(SAMPLE_RATE_HZ as f32),
+            master_peak: 0.0,
+            output_device_name: "Not started".to_string(),
+            audio_error: None,
+            clients: HashMap::new(),
+            next_client_id: 1,
+            origin: Instant::now(),
+        };
+        Self {
+            shared: Arc::new(Mutex::new(shared)),
+            running: Arc::new(AtomicBool::new(false)),
+            out_stream: Mutex::new(None),
+            out_producer: Mutex::new(None),
+            mdns: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn start_default() -> Result<Self, String> {
+        let ip = detect_lan_ipv4();
+        let engine = Self::new(ip, DEFAULT_CONTROL_PORT, DEFAULT_AUDIO_PORT);
+        engine.start(HostStartConfig::default())?;
+        Ok(engine)
+    }
+
+    pub fn start(&self, cfg: HostStartConfig) -> Result<(), String> {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        let ctrl_listener = TcpListener::bind(("0.0.0.0", cfg.control_port))
+            .map_err(|e| format!("control TCP bind :{}: {e}", cfg.control_port))?;
+        ctrl_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("control TCP nonblocking: {e}"))?;
+        let actual_ctrl_port = ctrl_listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(cfg.control_port);
+
+        let audio_sock = UdpSocket::bind(("0.0.0.0", cfg.audio_port))
+            .map_err(|e| format!("audio UDP bind :{}: {e}", cfg.audio_port))?;
+        audio_sock
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .map_err(|e| format!("audio UDP timeout: {e}"))?;
+        let actual_audio_port = audio_sock
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(cfg.audio_port);
+
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.control_port = actual_ctrl_port;
+            st.audio_port = actual_audio_port;
+        }
+
+        if cfg.enable_audio_output {
+            let rb = HeapRb::<f32>::new(OUTPUT_RING_SAMPLES);
+            let (prod, cons) = rb.split();
+            match AudioOutputStream::start(cfg.output_device_id.as_deref(), cons) {
+                Ok(stream) => {
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.output_device_name = stream.device_name.clone();
+                        st.audio_error = None;
+                    }
+                    *self.out_stream.lock().unwrap() = Some(stream);
+                    *self.out_producer.lock().unwrap() = Some(prod);
+                }
+                Err(err) => {
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.output_device_name = "Unavailable".to_string();
+                        st.audio_error = Some(err);
+                    }
+                }
+            }
+        } else {
+            let mut st = self.shared.lock().unwrap();
+            st.output_device_name = "Headless Mixer".to_string();
+            st.audio_error = None;
+        }
+
+        if cfg.enable_mdns {
+            let (ip, pin_req) = {
+                let st = self.shared.lock().unwrap();
+                (st.host_ip, st.pin.is_some())
+            };
+            if let Ok(adv) =
+                MdnsAdvertiser::start(&cfg.display_name, ip, actual_ctrl_port, actual_audio_port, pin_req)
+            {
+                *self.mdns.lock().unwrap() = Some(adv);
+            }
+        }
+
+        let mut threads = self.threads.lock().unwrap();
+
+        // Thread 1: TCP Control Listener (Hello / Welcome / Ping / ClientUpdate / Goodbye)
+        let running_ctrl = Arc::clone(&self.running);
+        let shared_ctrl = Arc::clone(&self.shared);
+        threads.push(
+            thread::Builder::new()
+                .name("kantair-host-ctrl".to_string())
+                .spawn(move || {
+                    while running_ctrl.load(Ordering::Relaxed) {
+                        match ctrl_listener.accept() {
+                            Ok((stream, addr)) => {
+                                let shared_conn = Arc::clone(&shared_ctrl);
+                                let running_conn = Arc::clone(&running_ctrl);
+                                let _ = thread::Builder::new()
+                                    .name(format!("kantair-client-{addr}"))
+                                    .spawn(move || {
+                                        handle_client_control(stream, addr, shared_conn, running_conn);
+                                    });
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(_) => {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn host ctrl thread: {e}"))?,
+        );
+
+        // Thread 2: UDP Audio Receiver + Decoder into per-client jitter buffers
+        let running_rx = Arc::clone(&self.running);
+        let shared_rx = Arc::clone(&self.shared);
+        threads.push(
+            thread::Builder::new()
+                .name("kantair-host-udp-rx".to_string())
+                .spawn(move || {
+                    let mut pkt = [0u8; MAX_PACKET_LEN];
+                    let mut pcm_dec = Pcm16Codec::new();
+                    let mut decoded = [0.0f32; FRAME_SAMPLES_5MS * 2];
+                    while running_rx.load(Ordering::Relaxed) {
+                        match audio_sock.recv_from(&mut pkt) {
+                            Ok((len, _src)) => {
+                                if let Ok((hdr, payload)) = decode_packet(&pkt[..len]) {
+                                    let mut st = match shared_rx.lock() {
+                                        Ok(g) => g,
+                                        Err(_) => continue,
+                                    };
+                                    if let Some(slot) = st.clients.get_mut(&hdr.client_id) {
+                                        slot.last_seen = Instant::now();
+                                        slot.remote_muted = hdr.flags.muted;
+                                        slot.packets_received += 1;
+
+                                        let n = if hdr.flags.muted || hdr.flags.silence {
+                                            decoded[..FRAME_SAMPLES_5MS].fill(0.0);
+                                            FRAME_SAMPLES_5MS
+                                        } else {
+                                            match hdr.codec {
+                                                CodecKind::Pcm16 => {
+                                                    pcm_dec.decode(payload, &mut decoded).unwrap_or(0)
+                                                }
+                                                CodecKind::Opus => {
+                                                    if slot.opus.is_none() {
+                                                        slot.opus = OpusCodec::new(
+                                                            SAMPLE_RATE_HZ,
+                                                            FRAME_SAMPLES_5MS,
+                                                        )
+                                                        .ok();
+                                                    }
+                                                    slot.opus
+                                                        .as_mut()
+                                                        .and_then(|c| c.decode(payload, &mut decoded).ok())
+                                                        .unwrap_or(0)
+                                                }
+                                            }
+                                        };
+                                        if n > 0 {
+                                            slot.jitter.push(hdr.seq_num, &decoded[..n]);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+                            Err(_) => thread::sleep(Duration::from_millis(2)),
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn host udp-rx thread: {e}"))?,
+        );
+
+        // Thread 3: 5 ms Real-Time Mixer + Karaoke Essentials DSP loop
+        let running_mix = Arc::clone(&self.running);
+        let shared_mix = Arc::clone(&self.shared);
+        let out_prod = self.out_producer.lock().unwrap().take();
+        threads.push(
+            thread::Builder::new()
+                .name("kantair-host-mixer".to_string())
+                .spawn(move || {
+                    let mut prod = out_prod;
+                    let frame_dur = Duration::from_millis(5);
+                    let mut next_tick = Instant::now() + frame_dur;
+                    let mut mix_buf = [0.0f32; FRAME_SAMPLES_5MS];
+                    let mut ch_buf = [0.0f32; FRAME_SAMPLES_5MS];
+
+                    while running_mix.load(Ordering::Relaxed) {
+                        mix_buf.fill(0.0);
+                        {
+                            if let Ok(mut st) = shared_mix.lock() {
+                                let now = Instant::now();
+                                st.clients.retain(|_, c| now.duration_since(c.last_seen) < Duration::from_secs(12));
+
+                                for slot in st.clients.values_mut() {
+                                    let _delivered = slot.jitter.pop(&mut ch_buf);
+                                    if slot.remote_muted {
+                                        ch_buf.fill(0.0);
+                                    }
+                                    let meter = slot.strip.process_frame(&mut ch_buf);
+                                    slot.peak = meter.peak;
+                                    slot.rms = meter.rms;
+                                    slot.gate_open = meter.gate_open;
+                                    for (dst, src) in mix_buf.iter_mut().zip(ch_buf.iter()) {
+                                        *dst += *src;
+                                    }
+                                }
+                                let peak = st.master.process_frame(&mut mix_buf);
+                                st.master_peak = peak;
+                            }
+                        }
+
+                        if let Some(p) = prod.as_mut() {
+                            let _ = p.push_slice(&mix_buf);
+                        }
+
+                        let now = Instant::now();
+                        if next_tick > now {
+                            thread::sleep(next_tick - now);
+                        }
+                        next_tick += frame_dur;
+                        if next_tick < now {
+                            next_tick = now + frame_dur;
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn host mixer thread: {e}"))?,
+        );
+
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        *self.mdns.lock().unwrap() = None;
+        *self.out_stream.lock().unwrap() = None;
+        let handles: Vec<_> = self.threads.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    pub fn set_output_device(&self, device_id: Option<String>) -> Result<(), String> {
+        let rb = HeapRb::<f32>::new(OUTPUT_RING_SAMPLES);
+        let (prod, cons) = rb.split();
+        let stream = AudioOutputStream::start(device_id.as_deref(), cons)?;
+        let name = stream.device_name.clone();
+        *self.out_stream.lock().unwrap() = Some(stream);
+        *self.out_producer.lock().unwrap() = Some(prod);
+        if let Ok(mut st) = self.shared.lock() {
+            st.output_device_name = name;
+            st.audio_error = None;
+        }
+        Ok(())
+    }
+
+    pub fn set_codec(&self, codec: CodecKind) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.active_codec = codec;
+        }
+    }
+
+    pub fn set_room_pin(&self, pin: Option<String>) -> Result<Option<String>, String> {
+        let normalized = match pin {
+            Some(p) if !p.trim().is_empty() => {
+                let p = p.trim().to_string();
+                if p.len() != 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("Room PIN must be exactly 4 digits".to_string());
+                }
+                Some(p)
+            }
+            _ => None,
+        };
+        if let Ok(mut st) = self.shared.lock() {
+            st.pin = normalized.clone();
+        }
+        Ok(normalized)
+    }
+
+    pub fn set_channel_params(
+        &self,
+        client_id: u8,
+        volume: f32,
+        muted: bool,
+        gate_threshold_db: f32,
+    ) -> Result<(), String> {
+        let mut st = self.shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let slot = st
+            .clients
+            .get_mut(&client_id)
+            .ok_or_else(|| format!("client {client_id} not connected"))?;
+        slot.strip.volume = volume.clamp(0.0, 2.0);
+        slot.strip.muted = muted;
+        slot.gate_threshold_db = gate_threshold_db.clamp(-70.0, -6.0);
+        slot.strip.gate.set_threshold_db(slot.gate_threshold_db);
+        Ok(())
+    }
+
+    pub fn kick_client(&self, client_id: u8) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.clients.remove(&client_id);
+        }
+    }
+
+    pub fn set_master_params(&self, master_gain: f32, reverb_wet: f32, muted: bool) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.master.master_gain = master_gain.clamp(0.0, 2.0);
+            st.master.reverb.set_wet_mix(reverb_wet.clamp(0.0, 1.0));
+            st.master.muted = muted;
+        }
+    }
+
+    pub fn snapshot(&self) -> HostSnapshot {
+        let st = self.shared.lock().unwrap();
+        let pairing = PairingUri::new(st.host_ip, st.control_port, st.pin.clone());
+        let pairing_uri = pairing.to_uri();
+        let qr_svg = render_pairing_qr_svg(&pairing).unwrap_or_default();
+
+        let mut clients: Vec<ClientSnapshot> = st
+            .clients
+            .values()
+            .map(|c| {
+                let jstats = c.jitter.stats();
+                ClientSnapshot {
+                    client_id: c.client_id,
+                    name: c.name.clone(),
+                    remote_ip: c.remote_ip.clone(),
+                    volume: c.strip.volume,
+                    muted: c.strip.muted,
+                    remote_muted: c.remote_muted,
+                    ptt_mode: c.ptt_mode,
+                    gate_threshold_db: c.gate_threshold_db,
+                    gate_open: c.gate_open,
+                    peak: c.peak,
+                    rms: c.rms,
+                    rtt_ms: c.rtt_ms,
+                    packets_received: c.packets_received,
+                    packets_lost: jstats.concealed_missing + jstats.dropped_late,
+                }
+            })
+            .collect();
+        clients.sort_by_key(|c| c.client_id);
+
+        HostSnapshot {
+            running: self.running.load(Ordering::Relaxed),
+            host_ip: st.host_ip.to_string(),
+            control_port: st.control_port,
+            audio_port: st.audio_port,
+            mdns_service_type: MDNS_SERVICE_TYPE.to_string(),
+            sample_rate_hz: SAMPLE_RATE_HZ,
+            frame_samples_5ms: FRAME_SAMPLES_5MS,
+            active_codec: st.active_codec,
+            output_device_name: st.output_device_name.clone(),
+            audio_error: st.audio_error.clone(),
+            pin_enabled: st.pin.is_some(),
+            pin: st.pin.clone(),
+            pairing_uri,
+            qr_svg,
+            master_gain: st.master.master_gain,
+            reverb_wet: st.master.reverb.wet_mix(),
+            master_muted: st.master.muted,
+            master_peak: st.master_peak,
+            limiter_gr: st.master.limiter.gain_reduction(),
+            clients,
+        }
+    }
+}
+
+impl Drop for HostEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn handle_client_control(
+    mut stream: TcpStream,
+    addr: SocketAddr,
+    shared: Arc<Mutex<HostSharedState>>,
+    running: Arc<AtomicBool>,
+) {
+    // Accepted sockets may inherit non-blocking mode from the listener on Windows/Unix.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_nodelay(true);
+    let read_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    let mut assigned_id: Option<u8> = None;
+    let mut last_ping_at: Option<Instant> = None;
+
+    while running.load(Ordering::Relaxed) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let msg: ControlMessage = match serde_json::from_str(line.trim()) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                match msg {
+                    ControlMessage::Hello {
+                        client_name,
+                        pin,
+                        preferred_codec,
+                    } => {
+                        let (welcome, rejected) = {
+                            let mut st = shared.lock().unwrap();
+                            if let Some(required) = st.pin.as_deref() {
+                                if pin.as_deref() != Some(required) {
+                                    (None, Some("Invalid Room PIN".to_string()))
+                                } else {
+                                    register_slot(&mut st, client_name, addr, preferred_codec)
+                                }
+                            } else {
+                                register_slot(&mut st, client_name, addr, preferred_codec)
+                            }
+                        };
+                        if let Some(reason) = rejected {
+                            let _ = write_control_msg(&mut stream, &ControlMessage::Rejected { reason });
+                            break;
+                        }
+                        if let Some((cid, resp)) = welcome {
+                            assigned_id = Some(cid);
+                            let _ = write_control_msg(&mut stream, &resp);
+                        }
+                    }
+                    ControlMessage::Ping { client_id, sent_us } => {
+                        let host_us = {
+                            let mut st = shared.lock().unwrap();
+                            let t = now_us(st.origin);
+                            if let Some(slot) = st.clients.get_mut(&client_id) {
+                                slot.last_seen = Instant::now();
+                                if let Some(prev) = last_ping_at.replace(Instant::now()) {
+                                    let _ = prev;
+                                }
+                            }
+                            t
+                        };
+                        let _ = write_control_msg(
+                            &mut stream,
+                            &ControlMessage::Pong {
+                                client_id,
+                                sent_us,
+                                host_us,
+                            },
+                        );
+                    }
+                    ControlMessage::ClientUpdate {
+                        client_id,
+                        input_gain_db,
+                        muted,
+                        ptt_mode,
+                    } => {
+                        if let Ok(mut st) = shared.lock() {
+                            if let Some(slot) = st.clients.get_mut(&client_id) {
+                                slot.last_seen = Instant::now();
+                                slot.strip.input_gain = db_to_linear(input_gain_db.clamp(-12.0, 18.0));
+                                slot.remote_muted = muted;
+                                slot.ptt_mode = ptt_mode;
+                            }
+                        }
+                    }
+                    ControlMessage::Goodbye { client_id } => {
+                        if let Ok(mut st) = shared.lock() {
+                            st.clients.remove(&client_id);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if let Some(cid) = assigned_id {
+        if let Ok(mut st) = shared.lock() {
+            st.clients.remove(&cid);
+        }
+    }
+}
+
+fn register_slot(
+    st: &mut HostSharedState,
+    client_name: String,
+    addr: SocketAddr,
+    _preferred_codec: CodecKind,
+) -> (Option<(u8, ControlMessage)>, Option<String>) {
+    let Some(client_id) = st.alloc_client_id() else {
+        return (None, Some("Room is full (max 8 mics)".to_string()));
+    };
+    let clean_name = client_name.trim();
+    let display_name = if clean_name.is_empty() {
+        format!("Mic {client_id}")
+    } else {
+        clean_name.chars().take(28).collect()
+    };
+    let slot = ClientSlot {
+        client_id,
+        name: display_name,
+        remote_ip: addr.ip().to_string(),
+        strip: ChannelStrip::new(SAMPLE_RATE_HZ as f32),
+        jitter: JitterBuffer::new(16, FRAME_SAMPLES_5MS, 2),
+        opus: None,
+        gate_threshold_db: -42.0,
+        remote_muted: false,
+        ptt_mode: false,
+        peak: 0.0,
+        rms: 0.0,
+        gate_open: false,
+        rtt_ms: 0.0,
+        packets_received: 0,
+        last_seen: Instant::now(),
+    };
+    let active_codec = st.active_codec;
+    let audio_port = st.audio_port;
+    st.clients.insert(client_id, slot);
+    (
+        Some((
+            client_id,
+            ControlMessage::Welcome {
+                client_id,
+                audio_port,
+                active_codec,
+                sample_rate_hz: SAMPLE_RATE_HZ,
+                frame_samples: FRAME_SAMPLES_5MS,
+            },
+        )),
+        None,
+    )
+}
+
+/// Connection parameters for `MicEngine::connect`.
+#[derive(Debug, Clone)]
+pub struct ConnectRequest {
+    pub host_ip: String,
+    pub control_port: u16,
+    pub client_name: String,
+    pub pin: Option<String>,
+    pub codec: CodecKind,
+    pub test_tone: bool,
+}
+
+/// Live Mic runtime snapshot polled by the Mic UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicSnapshot {
+    pub connected: bool,
+    pub status: String,
+    pub error: Option<String>,
+    pub host_ip: Option<String>,
+    pub client_id: Option<u8>,
+    pub active_codec: CodecKind,
+    pub muted: bool,
+    pub ptt_mode: bool,
+    pub gain_trim_db: f32,
+    pub level: f32,
+    pub rtt_ms: f32,
+    pub packets_sent: u64,
+    pub sample_rate_hz: u32,
+    pub frame_samples_5ms: usize,
+    pub default_audio_port: u16,
+    pub mdns_service_type: String,
+}
+
+struct MicSharedState {
+    connected: bool,
+    status: String,
+    error: Option<String>,
+    host_ip: Option<String>,
+    client_id: Option<u8>,
+    active_codec: CodecKind,
+    muted: bool,
+    ptt_mode: bool,
+    gain_trim_db: f32,
+    level: f32,
+    rtt_ms: f32,
+    packets_sent: u64,
+    dirty_update: bool,
+}
+
+/// Dedicated Kantair Mic capture & UDP streaming engine.
+pub struct MicEngine {
+    shared: Arc<Mutex<MicSharedState>>,
+    running: Arc<AtomicBool>,
+    in_stream: Mutex<Option<AudioInputStream>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Default for MicEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicEngine {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(MicSharedState {
+                connected: false,
+                status: "Ready".to_string(),
+                error: None,
+                host_ip: None,
+                client_id: None,
+                active_codec: CodecKind::Pcm16,
+                muted: false,
+                ptt_mode: false,
+                gain_trim_db: 0.0,
+                level: 0.0,
+                rtt_ms: 0.0,
+                packets_sent: 0,
+                dirty_update: false,
+            })),
+            running: Arc::new(AtomicBool::new(false)),
+            in_stream: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn connect(&self, req: ConnectRequest) -> Result<(), String> {
+        self.disconnect();
+
+        let target_ip: IpAddr = req
+            .host_ip
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid host IP: {}", req.host_ip))?;
+        let ctrl_addr = SocketAddr::new(target_ip, req.control_port);
+
+        let mut tcp = TcpStream::connect_timeout(&ctrl_addr, Duration::from_secs(4))
+            .map_err(|e| format!("could not connect to {ctrl_addr}: {e}"))?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_nodelay(true);
+
+        write_control_msg(
+            &mut tcp,
+            &ControlMessage::Hello {
+                client_name: req.client_name.clone(),
+                pin: req.pin.filter(|p| !p.trim().is_empty()),
+                preferred_codec: req.codec,
+            },
+        )
+        .map_err(|e| format!("handshake send failed: {e}"))?;
+
+        let mut reader = BufReader::new(tcp.try_clone().map_err(|e| e.to_string())?);
+        let mut resp_line = String::new();
+        reader
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("handshake read failed: {e}"))?;
+        let resp: ControlMessage = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("invalid host response: {e}"))?;
+
+        let (client_id, audio_port, active_codec) = match resp {
+            ControlMessage::Welcome {
+                client_id,
+                audio_port,
+                active_codec,
+                ..
+            } => (client_id, audio_port, active_codec),
+            ControlMessage::Rejected { reason } => {
+                if let Ok(mut st) = self.shared.lock() {
+                    st.error = Some(reason.clone());
+                    st.status = "Rejected".to_string();
+                }
+                return Err(reason);
+            }
+            _ => return Err("unexpected handshake response from host".to_string()),
+        };
+
+        let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind failed: {e}"))?;
+        let audio_addr = SocketAddr::new(target_ip, audio_port);
+        udp.connect(audio_addr)
+            .map_err(|e| format!("udp connect {audio_addr}: {e}"))?;
+
+        // Set up audio capture (or synthetic tone for headless loopback tests).
+        let rb = HeapRb::<f32>::new(INPUT_RING_SAMPLES);
+        let (prod, mut cons) = rb.split();
+        let mut audio_warning: Option<String> = None;
+        if !req.test_tone {
+            match AudioInputStream::start(None, prod) {
+                Ok(stream) => {
+                    *self.in_stream.lock().unwrap() = Some(stream);
+                }
+                Err(err) => {
+                    audio_warning = Some(err);
+                }
+            }
+        }
+
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.connected = true;
+            st.status = if audio_warning.is_some() {
+                "Connected (no mic)".to_string()
+            } else {
+                "Connected".to_string()
+            };
+            st.error = audio_warning;
+            st.host_ip = Some(target_ip.to_string());
+            st.client_id = Some(client_id);
+            st.active_codec = active_codec;
+            st.rtt_ms = 0.0;
+            st.packets_sent = 0;
+        }
+        self.running.store(true, Ordering::SeqCst);
+
+        let mut threads = self.threads.lock().unwrap();
+        let origin = Instant::now();
+
+        // Thread 1: Control Ping / ClientUpdate loop
+        let running_ctrl = Arc::clone(&self.running);
+        let shared_ctrl = Arc::clone(&self.shared);
+        threads.push(
+            thread::Builder::new()
+                .name("kantair-mic-ctrl".to_string())
+                .spawn(move || {
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut last_ping = Instant::now() - Duration::from_secs(1);
+                    let mut line = String::new();
+                    while running_ctrl.load(Ordering::Relaxed) {
+                        if last_ping.elapsed() >= Duration::from_secs(1) {
+                            let ping = ControlMessage::Ping {
+                                client_id,
+                                sent_us: now_us(origin),
+                            };
+                            if write_control_msg(&mut tcp, &ping).is_err() {
+                                break;
+                            }
+                            last_ping = Instant::now();
+                        }
+
+                        let update = {
+                            let mut st = shared_ctrl.lock().unwrap();
+                            if st.dirty_update {
+                                st.dirty_update = false;
+                                Some(ControlMessage::ClientUpdate {
+                                    client_id,
+                                    input_gain_db: st.gain_trim_db,
+                                    muted: st.muted,
+                                    ptt_mode: st.ptt_mode,
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(msg) = update {
+                            let _ = write_control_msg(&mut tcp, &msg);
+                        }
+
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if let Ok(ControlMessage::Pong { sent_us, .. }) =
+                                    serde_json::from_str::<ControlMessage>(line.trim())
+                                {
+                                    let rtt_us = now_us(origin).saturating_sub(sent_us);
+                                    if let Ok(mut st) = shared_ctrl.lock() {
+                                        st.rtt_ms = (rtt_us as f32) / 1000.0;
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let _ = write_control_msg(&mut tcp, &ControlMessage::Goodbye { client_id });
+                    if let Ok(mut st) = shared_ctrl.lock() {
+                        if running_ctrl.load(Ordering::Relaxed) {
+                            st.connected = false;
+                            st.status = "Disconnected".to_string();
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn mic ctrl thread: {e}"))?,
+        );
+
+        // Thread 2: 5 ms Capture -> Gain Trim -> Encode -> UDP TX
+        let running_tx = Arc::clone(&self.running);
+        let shared_tx = Arc::clone(&self.shared);
+        let test_tone = req.test_tone;
+        threads.push(
+            thread::Builder::new()
+                .name("kantair-mic-udp-tx".to_string())
+                .spawn(move || {
+                    let mut pcm_enc = Pcm16Codec::new();
+                    let mut opus_enc = if active_codec == CodecKind::Opus {
+                        OpusCodec::new(SAMPLE_RATE_HZ, FRAME_SAMPLES_5MS).ok()
+                    } else {
+                        None
+                    };
+                    let mut samples = [0.0f32; FRAME_SAMPLES_5MS];
+                    let mut payload = [0u8; MAX_PACKET_LEN];
+                    let mut pkt = [0u8; MAX_PACKET_LEN];
+                    let mut seq_num: u32 = 0;
+                    let mut phase = 0.0f32;
+                    let frame_dur = Duration::from_millis(5);
+                    let mut next_tick = Instant::now() + frame_dur;
+
+                    while running_tx.load(Ordering::Relaxed) {
+                        let (muted, gain_db) = {
+                            let st = shared_tx.lock().unwrap();
+                            (st.muted, st.gain_trim_db)
+                        };
+                        let gain = db_to_linear(gain_db);
+                        let mut peak = 0.0f32;
+
+                        if test_tone {
+                            for s in &mut samples {
+                                let v = (phase * 2.0 * std::f32::consts::PI).sin() * 0.35 * gain;
+                                phase += 440.0 / SAMPLE_RATE_HZ as f32;
+                                if phase >= 1.0 {
+                                    phase -= 1.0;
+                                }
+                                *s = if muted { 0.0 } else { v };
+                                peak = peak.max(s.abs());
+                            }
+                        } else {
+                            let popped = cons.pop_slice(&mut samples);
+                            if popped < FRAME_SAMPLES_5MS {
+                                samples[popped..].fill(0.0);
+                            }
+                            for s in &mut samples {
+                                *s = if muted { 0.0 } else { *s * gain };
+                                peak = peak.max(s.abs());
+                            }
+                        }
+
+                        let codec_used = if active_codec == CodecKind::Opus && opus_enc.is_some() {
+                            CodecKind::Opus
+                        } else {
+                            CodecKind::Pcm16
+                        };
+                        let payload_len = match codec_used {
+                            CodecKind::Pcm16 => pcm_enc.encode(&samples, &mut payload).unwrap_or(0),
+                            CodecKind::Opus => opus_enc
+                                .as_mut()
+                                .and_then(|c| c.encode(&samples, &mut payload).ok())
+                                .unwrap_or(0),
+                        };
+
+                        let hdr = AudioPacketHeader {
+                            codec: codec_used,
+                            flags: PacketFlags {
+                                muted,
+                                silence: peak < 1e-4,
+                            },
+                            client_id,
+                            seq_num,
+                            timestamp_us: now_us(origin) as u32,
+                        };
+                        if let Ok(total) = encode_packet(&hdr, &payload[..payload_len], &mut pkt) {
+                            let _ = udp.send(&pkt[..total]);
+                            seq_num = seq_num.wrapping_add(1) & kantair_protocol::MAX_SEQ_NUM;
+                            if let Ok(mut st) = shared_tx.lock() {
+                                st.level = peak;
+                                st.packets_sent += 1;
+                            }
+                        }
+
+                        let now = Instant::now();
+                        if next_tick > now {
+                            thread::sleep(next_tick - now);
+                        }
+                        next_tick += frame_dur;
+                        if next_tick < now {
+                            next_tick = now + frame_dur;
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn mic udp-tx thread: {e}"))?,
+        );
+
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        *self.in_stream.lock().unwrap() = None;
+        let handles: Vec<_> = self.threads.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Ok(mut st) = self.shared.lock() {
+            st.connected = false;
+            st.status = "Ready".to_string();
+            st.client_id = None;
+            st.level = 0.0;
+            st.rtt_ms = 0.0;
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.muted = muted;
+            st.dirty_update = true;
+        }
+    }
+
+    pub fn set_ptt_mode(&self, ptt_mode: bool) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.ptt_mode = ptt_mode;
+            st.dirty_update = true;
+        }
+    }
+
+    pub fn set_gain_trim_db(&self, gain_db: f32) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.gain_trim_db = gain_db.clamp(-12.0, 18.0);
+            st.dirty_update = true;
+        }
+    }
+
+    pub fn snapshot(&self) -> MicSnapshot {
+        let st = self.shared.lock().unwrap();
+        MicSnapshot {
+            connected: st.connected,
+            status: st.status.clone(),
+            error: st.error.clone(),
+            host_ip: st.host_ip.clone(),
+            client_id: st.client_id,
+            active_codec: st.active_codec,
+            muted: st.muted,
+            ptt_mode: st.ptt_mode,
+            gain_trim_db: st.gain_trim_db,
+            level: st.level,
+            rtt_ms: st.rtt_ms,
+            packets_sent: st.packets_sent,
+            sample_rate_hz: SAMPLE_RATE_HZ,
+            frame_samples_5ms: FRAME_SAMPLES_5MS,
+            default_audio_port: DEFAULT_AUDIO_PORT,
+            mdns_service_type: MDNS_SERVICE_TYPE.to_string(),
+        }
+    }
+}
+
+impl Drop for MicEngine {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn start_headless_host(codec: CodecKind, pin: Option<String>) -> HostEngine {
+        let host = HostEngine::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 0);
+        let _ = host.set_room_pin(pin).unwrap();
+        host.set_codec(codec);
+        host.start(HostStartConfig {
+            display_name: "Test Host".to_string(),
+            control_port: 0,
+            audio_port: 0,
+            output_device_id: None,
+            enable_audio_output: false,
+            enable_mdns: false,
+        })
+        .unwrap();
+        host
+    }
+
+    #[test]
+    fn loopback_pcm16_streams_audio_and_measures_dsp() {
+        let host = start_headless_host(CodecKind::Pcm16, None);
+        let h_snap = host.snapshot();
+
+        let mic = MicEngine::new();
+        mic.connect(ConnectRequest {
+            host_ip: "127.0.0.1".to_string(),
+            control_port: h_snap.control_port,
+            client_name: "Loopback Mic".to_string(),
+            pin: None,
+            codec: CodecKind::Pcm16,
+            test_tone: true,
+        })
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(220));
+
+        let host_after = host.snapshot();
+        let mic_after = mic.snapshot();
+
+        assert_eq!(host_after.clients.len(), 1);
+        assert_eq!(host_after.clients[0].name, "Loopback Mic");
+        assert!(host_after.clients[0].packets_received > 10);
+        assert!(host_after.master_peak > 0.01, "expected audio through DSP bus");
+        assert!(mic_after.packets_sent > 10);
+
+        mic.disconnect();
+        host.stop();
+    }
+
+    #[test]
+    fn loopback_opus_and_pin_enforcement() {
+        let host = start_headless_host(CodecKind::Opus, Some("4829".to_string()));
+        let ctrl_port = host.snapshot().control_port;
+        let mic = MicEngine::new();
+
+        let bad_pin = mic.connect(ConnectRequest {
+            host_ip: "127.0.0.1".to_string(),
+            control_port: ctrl_port,
+            client_name: "Intruder".to_string(),
+            pin: Some("0000".to_string()),
+            codec: CodecKind::Opus,
+            test_tone: true,
+        });
+        assert!(bad_pin.is_err());
+
+        mic.connect(ConnectRequest {
+            host_ip: "127.0.0.1".to_string(),
+            control_port: ctrl_port,
+            client_name: "Opus Singer".to_string(),
+            pin: Some("4829".to_string()),
+            codec: CodecKind::Opus,
+            test_tone: true,
+        })
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(260));
+        let snap = host.snapshot();
+        assert_eq!(snap.clients.len(), 1);
+        assert_eq!(snap.active_codec, CodecKind::Opus);
+        assert!(snap.clients[0].packets_received > 10);
+        assert!(snap.master_peak > 0.01, "expected Opus audio through DSP bus");
+
+        mic.disconnect();
+        host.stop();
+    }
+}

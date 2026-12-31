@@ -10,3 +10,10 @@ description = "Shared low-latency audio engine, codecs, Karaoke Essentials DSP, 
 [dependencies]
 kantair-protocol.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+cpal.workspace = true
+ringbuf.workspace = true
+opus-pure.workspace = true
+mdns-sd.workspace = true
+local-ip-address.workspace = true
+qrcode.workspace = true

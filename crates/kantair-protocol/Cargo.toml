@@ -8,3 +8,7 @@ repository.workspace = true
 description = "Binary UDP wire protocol and pairing URI helpers for Kantair."
 
 [dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
