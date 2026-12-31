@@ -1,0 +1,21 @@
+[package]
+name = "kantair-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Kantair Windows (+ future Android TV) Host Mixer Tauri v2 app."
+
+[lib]
+name = "kantair_host_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { workspace = true, features = [] }
+
+[dependencies]
+tauri = { workspace = true, features = [] }
+serde.workspace = true
+serde_json.workspace = true
+kantair-core.workspace = true
+kantair-protocol.workspace = true

@@ -1,0 +1,24 @@
+{
+  "name": "kantair",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Open-source, ultra-low-latency wireless karaoke microphone and mixer built with Tauri v2 and Rust.",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:web": "npm run build --workspace=@kantair/host && npm run build --workspace=@kantair/mic",
+    "dev:host": "npm run dev --workspace=@kantair/host",
+    "dev:mic": "npm run dev --workspace=@kantair/mic",
+    "tauri:host": "tauri dev --manifest-path apps/kantair-host/src-tauri/Cargo.toml",
+    "tauri:mic": "tauri dev --manifest-path apps/kantair-mic/src-tauri/Cargo.toml",
+    "test:rust": "cargo test --workspace",
+    "check": "npm run build:web && cargo check --workspace && cargo test --workspace"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "typescript": "^5.7.2"
+  }
+}

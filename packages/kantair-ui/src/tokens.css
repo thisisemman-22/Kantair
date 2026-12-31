@@ -1,0 +1,221 @@
+/* Kantair — Minimal Spatial Glass Design Tokens (Adaptive Dark / Light) */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0b0d14;
+  --bg-radial-glow: radial-gradient(circle at 50% -10%, rgba(110, 114, 255, 0.18), transparent 58%);
+  --bg-ambient-2: radial-gradient(circle at 85% 90%, rgba(79, 70, 229, 0.10), transparent 45%);
+  --surface-glass: rgba(20, 24, 38, 0.62);
+  --surface-glass-elevated: rgba(30, 35, 54, 0.72);
+  --surface-control: rgba(255, 255, 255, 0.06);
+  --surface-control-hover: rgba(255, 255, 255, 0.11);
+  --border-glass: rgba(255, 255, 255, 0.10);
+  --border-glass-highlight: rgba(255, 255, 255, 0.18);
+
+  --accent-primary: #6e72ff;
+  --accent-primary-hover: #8184ff;
+  --accent-glow: rgba(110, 114, 255, 0.36);
+
+  --text-primary: #f4f6fb;
+  --text-secondary: #9aa3b8;
+  --text-muted: #677089;
+
+  --vu-nominal: #22c55e;
+  --vu-caution: #f59e0b;
+  --vu-clip: #ef4444;
+  --vu-track: rgba(255, 255, 255, 0.08);
+
+  --shadow-glass: 0 18px 48px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --glass-blur: blur(24px) saturate(150%);
+  --radius-panel: 20px;
+  --radius-control: 12px;
+  --radius-pill: 9999px;
+
+  --font-ui: 'Inter', 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #f5f7fb;
+  --bg-radial-glow: radial-gradient(circle at 50% -10%, rgba(79, 70, 229, 0.12), transparent 58%);
+  --bg-ambient-2: radial-gradient(circle at 85% 90%, rgba(110, 114, 255, 0.09), transparent 45%);
+  --surface-glass: rgba(255, 255, 255, 0.68);
+  --surface-glass-elevated: rgba(255, 255, 255, 0.86);
+  --surface-control: rgba(15, 23, 42, 0.05);
+  --surface-control-hover: rgba(15, 23, 42, 0.09);
+  --border-glass: rgba(15, 23, 42, 0.08);
+  --border-glass-highlight: rgba(255, 255, 255, 0.90);
+
+  --accent-primary: #4f46e5;
+  --accent-primary-hover: #4338ca;
+  --accent-glow: rgba(79, 70, 229, 0.24);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #94a3b8;
+
+  --vu-nominal: #16a34a;
+  --vu-caution: #d97706;
+  --vu-clip: #dc2626;
+  --vu-track: rgba(15, 23, 42, 0.08);
+
+  --shadow-glass: 0 18px 40px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: var(--font-ui);
+  background-color: var(--bg-canvas);
+  background-image: var(--bg-radial-glow), var(--bg-ambient-2);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.glass-panel {
+  background: var(--surface-glass);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-panel);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-glass);
+}
+
+.glass-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-control);
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.glass-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-glass);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.glass-button:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--border-glass-highlight);
+}
+
+.glass-button:active {
+  transform: scale(0.98);
+}
+
+.glass-button--accent {
+  background: var(--accent-primary);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  box-shadow: 0 8px 24px var(--accent-glow);
+}
+
+.glass-button--accent:hover {
+  background: var(--accent-primary-hover);
+}
+
+.spatial-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--vu-track);
+  outline: none;
+}
+
+.spatial-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 12px var(--accent-glow);
+  cursor: pointer;
+}
+
+.spatial-orb-button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: none;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.spatial-orb-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent-primary);
+  pointer-events: none;
+  transition: transform 90ms ease-out, opacity 180ms ease;
+}
+
+.spatial-orb-core {
+  position: relative;
+  border-radius: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.42), rgba(110, 114, 255, 0.24) 36%, rgba(11, 13, 20, 0.72) 78%),
+    var(--surface-glass-elevated);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  box-shadow:
+    0 20px 55px rgba(0, 0, 0, 0.42),
+    inset 0 2px 12px rgba(255, 255, 255, 0.28),
+    0 0 42px var(--accent-glow);
+  backdrop-filter: blur(20px);
+  color: #f4f6fb;
+  transition: transform 140ms ease, filter 180ms ease, box-shadow 180ms ease;
+}
+
+.spatial-orb-button:active .spatial-orb-core {
+  transform: scale(0.96);
+}
+
+.spatial-orb-button--muted .spatial-orb-core {
+  filter: saturate(0.25) brightness(0.76);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35), inset 0 1px 6px rgba(255, 255, 255, 0.14);
+}

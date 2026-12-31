@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kantair Mic",
+  "version": "0.1.0",
+  "identifier": "dev.kantair.mic",
+  "build": {
+    "beforeDevCommand": "npm run dev --workspace=@kantair/mic",
+    "devUrl": "http://localhost:1421",
+    "beforeBuildCommand": "npm run build --workspace=@kantair/mic",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Kantair Mic",
+        "width": 412,
+        "height": 860,
+        "minWidth": 360,
+        "minHeight": 640,
+        "backgroundColor": "#0b0d14"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

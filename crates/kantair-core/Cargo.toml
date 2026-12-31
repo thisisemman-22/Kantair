@@ -1,0 +1,11 @@
+[package]
+name = "kantair-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared low-latency audio engine, codecs, Karaoke Essentials DSP, and jitter buffer for Kantair."
+
+[dependencies]
+kantair-protocol.workspace = true
+serde.workspace = true

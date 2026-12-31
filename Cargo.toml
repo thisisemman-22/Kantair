@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kantair-protocol",
+    "crates/kantair-core",
+    "apps/kantair-host/src-tauri",
+    "apps/kantair-mic/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Emmanuel Tamboong"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "2"
+tauri-build = "2"
+kantair-protocol = { path = "crates/kantair-protocol" }
+kantair-core = { path = "crates/kantair-core" }

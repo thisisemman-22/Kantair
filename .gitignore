@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Frontend build outputs
+dist/
+build/
+.vite/
+
+# Tauri & Android generated outputs
+apps/*/src-tauri/gen/android/.gradle/
+apps/*/src-tauri/gen/android/app/build/
+apps/*/src-tauri/gen/android/build/
+apps/*/src-tauri/gen/android/local.properties
+*.apk
+*.aab
+*.exe
+*.msi
+*.zip
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+config/local.json
+*.keystore
+*.jks
+*.pem
+*.key
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

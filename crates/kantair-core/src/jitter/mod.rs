@@ -1,0 +1,176 @@
+//! Fixed-capacity per-channel jitter buffer for real-time UDP audio frames.
+
+/// Runtime telemetry reported by a channel's jitter buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JitterStats {
+    pub buffered_frames: usize,
+    pub target_frames: usize,
+    pub dropped_late: u64,
+    pub concealed_missing: u64,
+    pub delivered_frames: u64,
+}
+
+/// Fixed-slot ring jitter buffer keyed by wrapping 24-bit `seq_num`.
+#[derive(Debug, Clone)]
+pub struct JitterBuffer {
+    slots: Vec<Option<Vec<f32>>>,
+    slot_seqs: Vec<Option<u32>>,
+    frame_samples: usize,
+    target_frames: usize,
+    next_seq: Option<u32>,
+    primed: bool,
+    stats: JitterStats,
+}
+
+impl JitterBuffer {
+    pub fn new(capacity_frames: usize, frame_samples: usize, target_frames: usize) -> Self {
+        let cap = capacity_frames.max(4);
+        let target = target_frames.clamp(1, cap - 1);
+        Self {
+            slots: vec![None; cap],
+            slot_seqs: vec![None; cap],
+            frame_samples,
+            target_frames: target,
+            next_seq: None,
+            primed: false,
+            stats: JitterStats {
+                target_frames: target,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Push a decoded frame ordered by its 24-bit sequence number.
+    pub fn push(&mut self, seq_num: u32, samples: &[f32]) {
+        let seq = seq_num & kantair_protocol::MAX_SEQ_NUM;
+        if let Some(expected) = self.next_seq {
+            let delta = seq_diff(seq, expected);
+            if delta < 0 {
+                // While priming before playback begins, accept earlier frames within window.
+                if !self.primed && (-delta) < self.slots.len() as i32 {
+                    self.next_seq = Some(seq);
+                } else {
+                    self.stats.dropped_late += 1;
+                    return;
+                }
+            } else if delta >= self.slots.len() as i32 {
+                // Large jump (reconnect or severe burst): reset gracefully around latest packet.
+                self.clear_slots();
+                self.next_seq = Some(seq);
+                self.primed = false;
+            }
+        } else {
+            self.next_seq = Some(seq);
+        }
+
+        let idx = (seq as usize) % self.slots.len();
+        let mut frame = self.slots[idx]
+            .take()
+            .unwrap_or_else(|| vec![0.0; self.frame_samples]);
+        let copy_len = samples.len().min(self.frame_samples);
+        frame[..copy_len].copy_from_slice(&samples[..copy_len]);
+        if copy_len < self.frame_samples {
+            frame[copy_len..].fill(0.0);
+        }
+        self.slots[idx] = Some(frame);
+        self.slot_seqs[idx] = Some(seq);
+
+        self.refresh_buffered_count();
+        if !self.primed && self.stats.buffered_frames >= self.target_frames {
+            self.primed = true;
+        }
+    }
+
+    /// Pop the next ordered frame into `out`. Returns `true` if real audio was delivered,
+    /// or `false` when still priming / concealing a missing packet (faded/silenced `out`).
+    pub fn pop(&mut self, out: &mut [f32]) -> bool {
+        let len = out.len().min(self.frame_samples);
+        if !self.primed {
+            out.fill(0.0);
+            return false;
+        }
+
+        let seq = match self.next_seq {
+            Some(s) => s,
+            None => {
+                out.fill(0.0);
+                return false;
+            }
+        };
+
+        let idx = (seq as usize) % self.slots.len();
+        self.next_seq = Some(seq.wrapping_add(1) & kantair_protocol::MAX_SEQ_NUM);
+
+        if self.slot_seqs[idx] == Some(seq) {
+            self.slot_seqs[idx] = None;
+            if let Some(frame) = self.slots[idx].as_ref() {
+                out[..len].copy_from_slice(&frame[..len]);
+                if len < out.len() {
+                    out[len..].fill(0.0);
+                }
+                self.stats.delivered_frames += 1;
+                self.refresh_buffered_count();
+                return true;
+            }
+        }
+
+        // Missing packet: output silence (Opus PLC replaces this when enabled).
+        out.fill(0.0);
+        self.stats.concealed_missing += 1;
+        self.refresh_buffered_count();
+        false
+    }
+
+    pub fn stats(&self) -> JitterStats {
+        self.stats
+    }
+
+    fn clear_slots(&mut self) {
+        for slot in &mut self.slot_seqs {
+            *slot = None;
+        }
+        self.stats.buffered_frames = 0;
+    }
+
+    fn refresh_buffered_count(&mut self) {
+        self.stats.buffered_frames = self.slot_seqs.iter().filter(|s| s.is_some()).count();
+    }
+}
+
+/// Signed modular difference `a - b` in 24-bit sequence space.
+#[inline]
+fn seq_diff(a: u32, b: u32) -> i32 {
+    let raw = a.wrapping_sub(b) & kantair_protocol::MAX_SEQ_NUM;
+    if raw >= (1 << 23) {
+        raw as i32 - (1 << 24)
+    } else {
+        raw as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorders_out_of_order_frames_and_conceals_gap() {
+        let mut jb = JitterBuffer::new(8, 4, 2);
+        jb.push(11, &[1.0, 1.0, 1.0, 1.0]);
+        jb.push(10, &[0.5, 0.5, 0.5, 0.5]);
+
+        let mut out = [0.0f32; 4];
+        assert!(jb.pop(&mut out));
+        assert_eq!(out, [0.5, 0.5, 0.5, 0.5]);
+        assert!(jb.pop(&mut out));
+        assert_eq!(out, [1.0, 1.0, 1.0, 1.0]);
+
+        // Frame 12 missing -> concealed
+        assert!(!jb.pop(&mut out));
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(jb.stats().concealed_missing, 1);
+
+        // Late frame 9 is dropped
+        jb.push(9, &[0.2; 4]);
+        assert_eq!(jb.stats().dropped_late, 1);
+    }
+}
