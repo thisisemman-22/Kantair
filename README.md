@@ -12,6 +12,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/thisisemman-22/Kantair/releases"><strong>Download v0.2.0-beta.1 Pre-Release</strong></a> ·
   <a href="docs/kantair-spec.md">Architecture &amp; Design Spec</a> ·
   <a href="LICENSE">MIT License</a>
 </p>
@@ -22,10 +23,10 @@
 
 Apple Music Sing locks wireless phone-as-a-mic karaoke inside Apple TV + iPhone hardware. **Kantair** brings that experience to everyone:
 
-- **Kantair (Host Mixer)** — Multi-mic vocal mixer outputting via low-latency shared audio (`cpal` / Windows WASAPI) so YouTube, Spotify, or any karaoke app plays alongside live vocals. Includes selectable output routing (speakers/HDMI or virtual cables like **VB-Cable**), Bluetooth high-latency warnings, live SVG **QR pairing + optional 4-digit Room PIN**, and an **All-in-One Karaoke Stage** (embedded YouTube + local video/audio files).
-- **Kantair Mic (Phone Mic)** — Dedicated mobile wireless microphone with **mDNS auto-discovery**, pairing URI / manual IP connect, interactive **Spatial Pulse Orb** Mute / Push-to-Talk, live RTT `ms` readout, VU halo, input gain trim (`-12 dB` to `+18 dB`), and an Android Foreground Microphone Service (`KantairMicService`) so screen lock or reading lyrics doesn't cut audio.
+- **Kantair (Host Mixer)** — Multi-mic vocal mixer outputting via low-latency shared audio (`cpal` / Windows WASAPI) so YouTube, Spotify, or any karaoke app plays alongside live vocals. Includes selectable output routing (speakers/HDMI or virtual cables like **VB-Cable**), Bluetooth high-latency warnings, live SVG **QR pairing + optional 4-digit Room PIN**, live **RTT ms & packet-loss %**, **Jitter Buffer presets** (`Ultra-Low 5 ms` / `Balanced 10 ms` / `Party Wi-Fi 20 ms`), persistent settings, and an **All-in-One Karaoke Stage** (embedded YouTube + local video/audio files).
+- **Kantair Mic (Phone Mic)** — Dedicated mobile wireless microphone with **mDNS auto-discovery**, **in-app camera QR scanner**, pairing URI / manual IP connect, **auto-reconnect on Wi-Fi drop**, persistent settings, interactive **Spatial Pulse Orb** Mute / Push-to-Talk, live RTT `ms` readout, VU halo, input gain trim (`-12 dB` to `+18 dB`), and an Android Foreground Microphone Service (`KantairMicService`) so screen lock or reading lyrics doesn't cut audio.
 - **Karaoke Essentials DSP** — Lock-free per-channel 100 Hz Butterworth high-pass filter, gentle hysteresis noise gate (cuts idle TV bleed), smooth channel volume/mute, parallel zero-dry-latency Schroeder karaoke reverb, and a soft-knee brickwall master limiter.
-- **Dual-Mode UDP Transport** — Uncompressed 48 kHz mono 16-bit PCM (5 ms frames, default) for lowest LAN latency, plus switchable pure-Rust **Opus** (`opus-pure`, `RestrictedLowDelay` + PLC) for congested Wi-Fi. Zero C/`libopus` cross-compile friction across Windows, Android, and macOS/iOS.
+- **Dual-Mode UDP Transport** — Uncompressed 48 kHz mono 16-bit PCM (5 ms frames, default) for lowest LAN latency, plus switchable pure-Rust **Opus** (`opus-pure`, `RestrictedLowDelay` + live Packet Loss Concealment on dropped frames) for congested Wi-Fi. Zero C/`libopus` cross-compile friction across Windows, Android, and macOS/iOS.
 
 ## Target Latency Budget (5 GHz LAN, Wired/HDMI Speakers)
 
@@ -97,8 +98,8 @@ adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-u
 
 - [x] **Phase 0** — Brand identity, Spatial Pulse Orb icons, design spec, Rust + Tauri v2 monorepo scaffold
 - [x] **Phase 1** — Dual-mode PCM16 + pure-Rust Opus engine, `cpal` I/O, TCP/UDP Host & Mic loopback tests
-- [x] **Phase 2** — Live v1 Host Mixer & Mic UIs, mDNS + QR SVG + Room PIN, All-in-One stage, Android Foreground Service
-- [ ] **Phase 3** — Real-device Android/5 GHz Wi-Fi latency tuning, Android TV D-pad focus polish, iOS TestFlight runner
+- [x] **Phase 2 (`v0.2.0-beta.1`)** — Complete Beta: Host Mixer & Mic UIs, mDNS + QR SVG + camera QR scanner, live Host RTT sync, jitter presets, Opus PLC, auto-reconnect, settings persistence, Android Foreground Service, Windows & Android release artifacts
+- [ ] **Phase 3** — Real-device latency bug fixes & tuning, Android TV Host APK + D-pad focus polish, iOS TestFlight runner
 
 ## License
 
