@@ -3,7 +3,7 @@ use std::sync::Arc;
 use kantair_core::audio::{list_output_devices as core_list_output_devices, AudioDeviceInfo};
 use kantair_core::engine::{HostEngine, HostSnapshot, HostStartConfig};
 use kantair_core::net::detect_lan_ipv4;
-use kantair_protocol::{CodecKind, DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT};
+use kantair_protocol::{CodecKind, JitterPreset, DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT};
 use tauri::{AppHandle, Manager, State};
 
 struct HostState {
@@ -37,6 +37,18 @@ fn set_output_device(state: State<'_, HostState>, device_id: Option<String>) -> 
 #[tauri::command]
 fn set_codec(state: State<'_, HostState>, codec: String) -> Result<(), String> {
     state.engine.set_codec(parse_codec(&codec)?);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_jitter_preset(state: State<'_, HostState>, preset: String) -> Result<(), String> {
+    let parsed = match preset.trim().to_ascii_lowercase().as_str() {
+        "ultralow" | "ultra-low" | "ultra_low" => JitterPreset::UltraLow,
+        "balanced" => JitterPreset::Balanced,
+        "partywifi" | "party-wifi" | "party_wifi" => JitterPreset::PartyWifi,
+        other => return Err(format!("unsupported jitter preset: {other}")),
+    };
+    state.engine.set_jitter_preset(parsed);
     Ok(())
 }
 
@@ -112,6 +124,7 @@ pub fn run() {
             list_output_devices,
             set_output_device,
             set_codec,
+            set_jitter_preset,
             set_room_pin,
             set_channel_params,
             kick_client,

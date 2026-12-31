@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { SpatialOrb, VuMeter } from '@kantair/ui';
+import { QrScannerModal } from './QrScannerModal';
 
 interface MicSnapshot {
   connected: boolean;
@@ -15,6 +16,7 @@ interface MicSnapshot {
   level: number;
   rttMs: number;
   packetsSent: number;
+  autoReconnect: boolean;
   sampleRateHz: number;
   frameSamples5ms: number;
   defaultAudioPort: number;
@@ -43,23 +45,49 @@ const FALLBACK_SNAPSHOT: MicSnapshot = {
   level: 0,
   rttMs: 0,
   packetsSent: 0,
+  autoReconnect: true,
   sampleRateHz: 48000,
   frameSamples5ms: 240,
   defaultAudioPort: 47811,
   mdnsServiceType: '_kantair._udp.local.',
 };
 
+const MIC_SETTINGS_KEY = 'kantair.mic.settings.v1';
+
+interface SavedMicSettings {
+  theme?: 'dark' | 'light';
+  clientName?: string;
+  hostIp?: string;
+  controlPort?: string;
+  preferredCodec?: 'pcm' | 'opus';
+  pttMode?: boolean;
+  gainTrimDb?: number;
+  autoReconnect?: boolean;
+}
+
+function loadMicSettings(): SavedMicSettings {
+  try {
+    const raw = window.localStorage.getItem(MIC_SETTINGS_KEY);
+    return raw ? (JSON.parse(raw) as SavedMicSettings) : {};
+  } catch {
+    return {};
+  }
+}
+
 export const App: React.FC = () => {
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const initial = useMemo(() => loadMicSettings(), []);
+  const [theme, setTheme] = useState<'dark' | 'light'>(initial.theme ?? 'dark');
   const [snapshot, setSnapshot] = useState<MicSnapshot>(FALLBACK_SNAPSHOT);
   const [discovered, setDiscovered] = useState<DiscoveredHost[]>([]);
   const [showJoin, setShowJoin] = useState(true);
-  const [clientName, setClientName] = useState('Singer');
-  const [hostIp, setHostIp] = useState('127.0.0.1');
-  const [controlPort, setControlPort] = useState('47810');
+  const [showScanner, setShowScanner] = useState(false);
+  const [clientName, setClientName] = useState(initial.clientName ?? 'Singer');
+  const [hostIp, setHostIp] = useState(initial.hostIp ?? '127.0.0.1');
+  const [controlPort, setControlPort] = useState(initial.controlPort ?? '47810');
   const [roomPin, setRoomPin] = useState('');
   const [pairingUri, setPairingUri] = useState('');
-  const [preferredCodec, setPreferredCodec] = useState<'pcm' | 'opus'>('pcm');
+  const [preferredCodec, setPreferredCodec] = useState<'pcm' | 'opus'>(initial.preferredCodec ?? 'pcm');
+  const [autoReconnect, setAutoReconnect] = useState(initial.autoReconnect ?? true);
   const [testTone, setTestTone] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
@@ -67,10 +95,48 @@ export const App: React.FC = () => {
 
   const effectiveMuted = snapshot.pttMode ? !pttHeld : snapshot.muted;
   const isLive = snapshot.connected && !effectiveMuted;
+  const isReconnecting = snapshot.status.toLowerCase().includes('reconnect');
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (typeof initial.gainTrimDb === 'number') {
+      invoke('set_mic_gain_trim', { gainDb: initial.gainTrimDb }).catch(() => {});
+    }
+    if (initial.pttMode) {
+      invoke('set_mic_ptt_mode', { pttMode: true }).catch(() => {});
+      invoke('set_mic_muted', { muted: true }).catch(() => {});
+    }
+  }, [initial]);
+
+  useEffect(() => {
+    try {
+      const payload: SavedMicSettings = {
+        theme,
+        clientName,
+        hostIp,
+        controlPort,
+        preferredCodec,
+        pttMode: snapshot.pttMode,
+        gainTrimDb: snapshot.gainTrimDb,
+        autoReconnect,
+      };
+      window.localStorage.setItem(MIC_SETTINGS_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage failures.
+    }
+  }, [
+    theme,
+    clientName,
+    hostIp,
+    controlPort,
+    preferredCodec,
+    snapshot.pttMode,
+    snapshot.gainTrimDb,
+    autoReconnect,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -120,6 +186,7 @@ export const App: React.FC = () => {
         pin: roomPin.trim() || null,
         codec: preferredCodec,
         testTone,
+        autoReconnect,
       });
       setShowJoin(false);
     } catch (err) {
@@ -129,16 +196,19 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleConnectUri = async () => {
-    if (!pairingUri.trim()) return;
+  const handleConnectUri = async (uriOverride?: string) => {
+    const targetUri = (uriOverride ?? pairingUri).trim();
+    if (!targetUri) return;
     setConnectError(null);
     setConnecting(true);
     try {
       await invoke('connect_pairing_uri', {
-        uri: pairingUri.trim(),
+        uri: targetUri,
         clientName: clientName.trim() || 'Singer',
         codec: preferredCodec,
+        autoReconnect,
       });
+      setPairingUri(targetUri);
       setShowJoin(false);
     } catch (err) {
       setConnectError(String(err));
@@ -180,7 +250,7 @@ export const App: React.FC = () => {
       <header className="glass-panel mic-topbar">
         <span className="glass-pill">
           <span className={`status-dot ${isLive ? 'status-dot--live' : ''}`} />
-          <span>{snapshot.connected ? snapshot.hostIp : snapshot.status}</span>
+          <span>{snapshot.connected ? snapshot.hostIp : isReconnecting ? 'Reconnecting…' : snapshot.status}</span>
           <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             {snapshot.connected && snapshot.rttMs > 0 ? `${snapshot.rttMs.toFixed(0)} ms` : '-- ms'}
           </span>
@@ -210,7 +280,7 @@ export const App: React.FC = () => {
       </header>
 
       <main className="mic-center">
-        {showJoin && !snapshot.connected ? (
+        {showJoin && !snapshot.connected && !isReconnecting ? (
           <section className="glass-panel join-sheet">
             <div className="mic-row">
               <strong style={{ fontSize: 14.5 }}>Connect to Kantair Host</strong>
@@ -293,6 +363,15 @@ export const App: React.FC = () => {
             </div>
 
             <label className="mic-row" style={{ cursor: 'pointer', fontSize: 12 }}>
+              <span>Auto-reconnect if Wi-Fi drops</span>
+              <input
+                type="checkbox"
+                checked={autoReconnect}
+                onChange={(e) => setAutoReconnect(e.target.checked)}
+              />
+            </label>
+
+            <label className="mic-row" style={{ cursor: 'pointer', fontSize: 12 }}>
               <span>Send 440 Hz test tone (loopback check)</span>
               <input
                 type="checkbox"
@@ -301,14 +380,23 @@ export const App: React.FC = () => {
               />
             </label>
 
-            <button
-              type="button"
-              className="glass-button glass-button--accent"
-              disabled={connecting}
-              onClick={() => void handleConnect()}
-            >
-              {connecting ? 'Connecting…' : 'Connect to Host'}
-            </button>
+            <div className="join-grid" style={{ gridTemplateColumns: '1fr auto' }}>
+              <button
+                type="button"
+                className="glass-button glass-button--accent"
+                disabled={connecting}
+                onClick={() => void handleConnect()}
+              >
+                {connecting ? 'Connecting…' : 'Connect to Host'}
+              </button>
+              <button
+                type="button"
+                className="glass-button"
+                onClick={() => setShowScanner(true)}
+              >
+                Scan QR
+              </button>
+            </div>
 
             <div className="join-grid" style={{ gridTemplateColumns: '1fr auto' }}>
               <input
@@ -422,6 +510,16 @@ export const App: React.FC = () => {
           </span>
         </div>
       </footer>
+
+      {showScanner && (
+        <QrScannerModal
+          onDetected={(uri) => {
+            setShowScanner(false);
+            void handleConnectUri(uri);
+          }}
+          onClose={() => setShowScanner(false)}
+        />
+      )}
     </div>
   );
 };

@@ -41,6 +41,7 @@ fn connect_host(
     pin: Option<String>,
     codec: String,
     test_tone: bool,
+    auto_reconnect: Option<bool>,
 ) -> Result<(), String> {
     let codec_kind = parse_codec(&codec)?;
     state.engine.connect(ConnectRequest {
@@ -50,6 +51,7 @@ fn connect_host(
         pin,
         codec: codec_kind,
         test_tone,
+        auto_reconnect: auto_reconnect.unwrap_or(true),
     })
 }
 
@@ -59,6 +61,7 @@ fn connect_pairing_uri(
     uri: String,
     client_name: String,
     codec: String,
+    auto_reconnect: Option<bool>,
 ) -> Result<(), String> {
     let parsed = PairingUri::parse_uri(&uri).map_err(|e| e.to_string())?;
     let codec_kind = parse_codec(&codec)?;
@@ -69,6 +72,7 @@ fn connect_pairing_uri(
         pin: parsed.pin,
         codec: codec_kind,
         test_tone: false,
+        auto_reconnect: auto_reconnect.unwrap_or(true),
     })
 }
 

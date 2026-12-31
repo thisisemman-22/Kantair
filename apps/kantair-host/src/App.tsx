@@ -36,6 +36,7 @@ interface HostSnapshot {
   sampleRateHz: number;
   frameSamples5ms: number;
   activeCodec: 'pcm16' | 'opus';
+  jitterPreset: 'ultraLow' | 'balanced' | 'partyWifi';
   outputDeviceName: string;
   audioError: string | null;
   pinEnabled: boolean;
@@ -61,6 +62,7 @@ const FALLBACK_SNAPSHOT: HostSnapshot = {
   sampleRateHz: 48000,
   frameSamples5ms: 240,
   activeCodec: 'pcm16',
+  jitterPreset: 'balanced',
   outputDeviceName: 'Preview (no Tauri runtime)',
   audioError: null,
   pinEnabled: false,
@@ -98,12 +100,33 @@ function parseYouTubeEmbedUrl(raw: string): string | null {
   return null;
 }
 
+const HOST_SETTINGS_KEY = 'kantair.host.settings.v1';
+
+interface SavedHostSettings {
+  theme?: 'dark' | 'light';
+  selectedDeviceId?: string;
+  codec?: 'pcm' | 'opus';
+  jitterPreset?: 'ultraLow' | 'balanced' | 'partyWifi';
+  reverbWet?: number;
+  masterGain?: number;
+}
+
+function loadHostSettings(): SavedHostSettings {
+  try {
+    const raw = window.localStorage.getItem(HOST_SETTINGS_KEY);
+    return raw ? (JSON.parse(raw) as SavedHostSettings) : {};
+  } catch {
+    return {};
+  }
+}
+
 export const App: React.FC = () => {
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const initial = useMemo(() => loadHostSettings(), []);
+  const [theme, setTheme] = useState<'dark' | 'light'>(initial.theme ?? 'dark');
   const [mode, setMode] = useState<HostMode>('standalone');
   const [snapshot, setSnapshot] = useState<HostSnapshot>(FALLBACK_SNAPSHOT);
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(initial.selectedDeviceId ?? '');
   const [showJoin, setShowJoin] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
   const [mediaUrlInput, setMediaUrlInput] = useState('');
@@ -111,20 +134,70 @@ export const App: React.FC = () => {
   const [localMediaUrl, setLocalMediaUrl] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const appliedPrefsRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
   useEffect(() => {
+    try {
+      const payload: SavedHostSettings = {
+        theme,
+        selectedDeviceId,
+        codec: snapshot.activeCodec === 'opus' ? 'opus' : 'pcm',
+        jitterPreset: snapshot.jitterPreset,
+        reverbWet: snapshot.reverbWet,
+        masterGain: snapshot.masterGain,
+      };
+      window.localStorage.setItem(HOST_SETTINGS_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota / privacy mode failures.
+    }
+  }, [
+    theme,
+    selectedDeviceId,
+    snapshot.activeCodec,
+    snapshot.jitterPreset,
+    snapshot.reverbWet,
+    snapshot.masterGain,
+  ]);
+
+  useEffect(() => {
     invoke<AudioDeviceInfo[]>('list_output_devices')
       .then((list) => {
         setDevices(list);
-        const def = list.find((d) => d.isDefault);
-        if (def) setSelectedDeviceId(def.id);
+        const saved = initial.selectedDeviceId
+          ? list.find((d) => d.id === initial.selectedDeviceId)
+          : undefined;
+        const chosen = saved ?? list.find((d) => d.isDefault);
+        if (chosen) {
+          setSelectedDeviceId(chosen.id);
+          if (saved) {
+            invoke('set_output_device', { deviceId: saved.id }).catch(() => {});
+          }
+        }
       })
       .catch(() => {});
-  }, []);
+  }, [initial.selectedDeviceId]);
+
+  useEffect(() => {
+    if (appliedPrefsRef.current) return;
+    appliedPrefsRef.current = true;
+    if (initial.codec) {
+      invoke('set_codec', { codec: initial.codec }).catch(() => {});
+    }
+    if (initial.jitterPreset) {
+      invoke('set_jitter_preset', { preset: initial.jitterPreset }).catch(() => {});
+    }
+    if (typeof initial.reverbWet === 'number' || typeof initial.masterGain === 'number') {
+      invoke('set_master_params', {
+        masterGain: initial.masterGain ?? 1,
+        reverbWet: initial.reverbWet ?? 0.22,
+        muted: false,
+      }).catch(() => {});
+    }
+  }, [initial]);
 
   useEffect(() => {
     let active = true;
@@ -162,6 +235,11 @@ export const App: React.FC = () => {
 
   const handleCodecChange = (codec: 'pcm' | 'opus') => {
     invoke('set_codec', { codec }).catch(() => {});
+  };
+
+  const handleJitterPresetChange = (preset: 'ultraLow' | 'balanced' | 'partyWifi') => {
+    setSnapshot((prev) => ({ ...prev, jitterPreset: preset }));
+    invoke('set_jitter_preset', { preset }).catch(() => {});
   };
 
   const handleTogglePin = () => {
@@ -295,6 +373,19 @@ export const App: React.FC = () => {
             </button>
           </div>
 
+          <select
+            className="glass-select"
+            aria-label="Jitter buffer preset"
+            value={snapshot.jitterPreset}
+            onChange={(e) =>
+              handleJitterPresetChange(e.target.value as 'ultraLow' | 'balanced' | 'partyWifi')
+            }
+          >
+            <option value="ultraLow">Buffer: Ultra-Low (5 ms)</option>
+            <option value="balanced">Buffer: Balanced (10 ms)</option>
+            <option value="partyWifi">Buffer: Party Wi-Fi (20 ms)</option>
+          </select>
+
           <button
             type="button"
             className="glass-button glass-button--accent"
@@ -357,7 +448,15 @@ export const App: React.FC = () => {
                         </span>
                       </div>
                       <div className="channel-sub mono">
-                        {client.remoteIp} · Lost {client.packetsLost}
+                        {client.remoteIp} · Lost {client.packetsLost} (
+                        {client.packetsReceived + client.packetsLost > 0
+                          ? (
+                              (client.packetsLost /
+                                (client.packetsReceived + client.packetsLost)) *
+                              100
+                            ).toFixed(1)
+                          : '0.0'}
+                        %)
                       </div>
                     </div>
 
@@ -622,6 +721,10 @@ export const App: React.FC = () => {
                 {snapshot.pinEnabled ? 'Disable PIN' : 'Enable PIN'}
               </button>
             </div>
+            <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+              Tip: Use <strong>5 GHz Wi-Fi</strong> and wired/HDMI speakers. If a phone cannot reach
+              the Host, allow Kantair on <strong>Private networks</strong> in Windows Firewall.
+            </p>
           </aside>
         </>
       )}

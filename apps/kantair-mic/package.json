@@ -1,7 +1,7 @@
 {
   "name": "@kantair/mic",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0-beta.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,6 +12,7 @@
   "dependencies": {
     "@kantair/ui": "*",
     "@tauri-apps/api": "^2",
+    "jsqr": "^1.4.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

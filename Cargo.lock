@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "kantair-core"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "cpal",
  "kantair-protocol",
@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "kantair-host"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "kantair-core",
  "kantair-protocol",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "kantair-mic"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "kantair-core",
  "kantair-protocol",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "kantair-protocol"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "serde",
  "serde_json",
