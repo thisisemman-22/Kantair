@@ -24,6 +24,12 @@ fn get_host_snapshot(state: State<'_, HostState>) -> HostSnapshot {
 }
 
 #[tauri::command]
+fn retry_host_start(state: State<'_, HostState>) -> Result<(), String> {
+    state.engine.stop();
+    state.engine.start(HostStartConfig::default())
+}
+
+#[tauri::command]
 fn list_output_devices() -> Vec<AudioDeviceInfo> {
     core_list_output_devices()
 }
@@ -121,6 +127,7 @@ pub fn run() {
         .manage(HostState { engine })
         .invoke_handler(tauri::generate_handler![
             get_host_snapshot,
+            retry_host_start,
             list_output_devices,
             set_output_device,
             set_codec,

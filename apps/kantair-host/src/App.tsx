@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core';
 import {
   AlertBanner,
+  DiagnosticEntry,
+  DiagnosticsModal,
   FeedbackTone,
   Icon,
   SpatialOrb,
@@ -33,6 +35,7 @@ interface ClientSnapshot {
   rttMs: number;
   packetsReceived: number;
   packetsLost: number;
+  resyncCount: number;
 }
 
 interface HostEvent {
@@ -53,6 +56,8 @@ interface HostSnapshot {
   jitterPreset: 'ultraLow' | 'balanced' | 'partyWifi';
   outputDeviceName: string;
   audioError: string | null;
+  networkError: string | null;
+  mdnsWarning: string | null;
   pinEnabled: boolean;
   pin: string | null;
   pairingUri: string;
@@ -80,6 +85,8 @@ const FALLBACK_SNAPSHOT: HostSnapshot = {
   jitterPreset: 'balanced',
   outputDeviceName: 'Preview (no Tauri runtime)',
   audioError: null,
+  networkError: null,
+  mdnsWarning: null,
   pinEnabled: false,
   pin: null,
   pairingUri: 'kantair://join?ip=127.0.0.1&port=47810',
@@ -162,19 +169,59 @@ export const App: React.FC = () => {
   const [localMediaUrl, setLocalMediaUrl] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [diagLog, setDiagLog] = useState<DiagnosticEntry[]>([]);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [uiError, setUiError] = useState<string | null>(null);
   const [dismissedLossBanner, setDismissedLossBanner] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const appliedPrefsRef = useRef(false);
   const lastEventIdRef = useRef(0);
+  const pollFailCountRef = useRef(0);
 
-  const pushToast = useCallback((tone: FeedbackTone, message: string, idOverride?: string) => {
-    const id = idOverride ?? `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
-  }, []);
+  const recordLog = useCallback(
+    (tone: FeedbackTone, source: string, message: string, details?: string) => {
+      const entry: DiagnosticEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: new Date().toLocaleTimeString(),
+        tone,
+        source,
+        message,
+        details,
+      };
+      setDiagLog((prev) => [...prev.slice(-49), entry]);
+    },
+    [],
+  );
+
+  const pushToast = useCallback(
+    (tone: FeedbackTone, message: string, idOverride?: string, details?: string) => {
+      recordLog(tone, 'host', message, details);
+      const id = idOverride ?? `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4500);
+    },
+    [recordLog],
+  );
+
+  useEffect(() => {
+    const onErr = (ev: ErrorEvent) => {
+      recordLog('error', 'window', ev.message || 'Uncaught runtime error', ev.error?.stack);
+      setUiError(ev.message || 'Unexpected runtime error');
+    };
+    const onRej = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason);
+      recordLog('error', 'promise', reason, ev.reason?.stack);
+      setUiError(`Unhandled error: ${reason}`);
+    };
+    window.addEventListener('error', onErr);
+    window.addEventListener('unhandledrejection', onRej);
+    return () => {
+      window.removeEventListener('error', onErr);
+      window.removeEventListener('unhandledrejection', onRej);
+    };
+  }, [recordLog]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -251,6 +298,7 @@ export const App: React.FC = () => {
       invoke<HostSnapshot>('get_host_snapshot')
         .then((snap) => {
           if (!active) return;
+          pollFailCountRef.current = 0;
           setSnapshot(snap);
           if (snap.recentEvents?.length) {
             for (const ev of snap.recentEvents) {
@@ -269,7 +317,12 @@ export const App: React.FC = () => {
             }
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          pollFailCountRef.current += 1;
+          if (pollFailCountRef.current === 20) {
+            recordLog('warning', 'ipc', 'Host status polling failed repeatedly', String(err));
+          }
+        });
     };
     poll();
     const id = window.setInterval(poll, 50);
@@ -277,7 +330,7 @@ export const App: React.FC = () => {
       active = false;
       window.clearInterval(id);
     };
-  }, [pushToast]);
+  }, [pushToast, recordLog]);
 
   useEffect(() => {
     return () => {
@@ -406,7 +459,27 @@ export const App: React.FC = () => {
     setLocalMediaUrl(URL.createObjectURL(file));
   };
 
+  const handleRetryHostStart = () => {
+    invoke('retry_host_start')
+      .then(() => {
+        pushToast('success', 'Host server restarted successfully');
+      })
+      .catch((err) => {
+        const msg = `Retry failed: ${String(err)}`;
+        setUiError(msg);
+        pushToast('error', msg);
+      });
+  };
+
+  const handleCopyText = (text: string, label: string) => {
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => pushToast('success', `${label} copied`))
+      .catch(() => pushToast('error', 'Clipboard unavailable'));
+  };
+
   const limiterActive = snapshot.limiterGr < 0.96;
+  const errorCount = diagLog.filter((d) => d.tone === 'error').length;
 
   return (
     <div className="host-shell">
@@ -500,6 +573,17 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="glass-button"
+            aria-label="Open diagnostics logs"
+            onClick={() => setShowDiagnostics(true)}
+            style={errorCount > 0 ? { borderColor: 'rgba(239, 68, 68, 0.55)', color: 'var(--vu-clip)' } : undefined}
+          >
+            <Icon name={errorCount > 0 ? 'alert' : 'info'} size={15} />
+            Logs{errorCount > 0 ? ` (${errorCount})` : ''}
+          </button>
+
+          <button
+            type="button"
+            className="glass-button"
             aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
           >
@@ -510,11 +594,29 @@ export const App: React.FC = () => {
       </header>
 
       <div className="alert-stack">
+        {snapshot.networkError && (
+          <AlertBanner
+            tone="error"
+            title="Host Network Server Failed"
+            message="Kantair could not open its LAN ports. Close any other Kantair instance or check firewall rules."
+            details={snapshot.networkError}
+            actions={[
+              {
+                label: 'Retry Server Start',
+                primary: true,
+                onClick: handleRetryHostStart,
+              },
+            ]}
+            onCopy={() => handleCopyText(snapshot.networkError ?? '', 'Network error')}
+          />
+        )}
+
         {(snapshot.audioError || uiError) && (
           <AlertBanner
             tone="error"
-            title="Audio Output Issue"
+            title="Audio / Runtime Issue"
             message={uiError ?? snapshot.audioError ?? ''}
+            details={uiError && snapshot.audioError ? snapshot.audioError : undefined}
             actions={[
               {
                 label: 'Retry Default Output',
@@ -522,7 +624,21 @@ export const App: React.FC = () => {
                 onClick: () => handleOutputChange(''),
               },
             ]}
+            onCopy={() =>
+              handleCopyText(
+                `${uiError ?? ''}\n${snapshot.audioError ?? ''}`.trim(),
+                'Error details',
+              )
+            }
             onDismiss={uiError ? () => setUiError(null) : undefined}
+          />
+        )}
+
+        {snapshot.mdnsWarning && (
+          <AlertBanner
+            tone="warning"
+            title="Auto-Discovery Unavailable"
+            message={snapshot.mdnsWarning}
           />
         )}
 
@@ -938,6 +1054,25 @@ export const App: React.FC = () => {
       )}
 
       <ToastStack items={toasts} onDismiss={dismissToast} position="host" />
+
+      {showDiagnostics && (
+        <DiagnosticsModal
+          title="Kantair Host"
+          summary={{
+            Version: '0.2.0-beta.2',
+            Running: snapshot.running,
+            Address: `${snapshot.hostIp}:${snapshot.audioPort}`,
+            Codec: snapshot.activeCodec,
+            Buffer: snapshot.jitterPreset,
+            Output: snapshot.outputDeviceName,
+            Clients: snapshot.clients.length,
+            Resyncs: snapshot.clients.reduce((sum, c) => sum + (c.resyncCount ?? 0), 0),
+          }}
+          entries={diagLog}
+          onClear={() => setDiagLog([])}
+          onClose={() => setShowDiagnostics(false)}
+        />
+      )}
     </div>
   );
 };

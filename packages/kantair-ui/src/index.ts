@@ -8,3 +8,7 @@ export { AlertBanner } from './components/AlertBanner';
 export type { AlertAction, AlertBannerProps, FeedbackTone } from './components/AlertBanner';
 export { ToastStack } from './components/ToastStack';
 export type { ToastItem, ToastStackProps } from './components/ToastStack';
+export { ErrorBoundary } from './components/ErrorBoundary';
+export type { ErrorBoundaryProps } from './components/ErrorBoundary';
+export { DiagnosticsModal } from './components/DiagnosticsModal';
+export type { DiagnosticEntry, DiagnosticsModalProps } from './components/DiagnosticsModal';

@@ -97,6 +97,7 @@ pub struct ClientSnapshot {
     pub rtt_ms: f32,
     pub packets_received: u64,
     pub packets_lost: u64,
+    pub resync_count: u64,
 }
 
 /// Complete Host runtime state snapshot polled by the Host UI.
@@ -114,6 +115,8 @@ pub struct HostSnapshot {
     pub jitter_preset: JitterPreset,
     pub output_device_name: String,
     pub audio_error: Option<String>,
+    pub network_error: Option<String>,
+    pub mdns_warning: Option<String>,
     pub pin_enabled: bool,
     pub pin: Option<String>,
     pub pairing_uri: String,
@@ -158,6 +161,8 @@ struct HostSharedState {
     master_peak: f32,
     output_device_name: String,
     audio_error: Option<String>,
+    network_error: Option<String>,
+    mdns_warning: Option<String>,
     clients: HashMap<u8, ClientSlot>,
     events: VecDeque<HostEvent>,
     next_event_id: u64,
@@ -241,6 +246,8 @@ impl HostEngine {
             master_peak: 0.0,
             output_device_name: "Not started".to_string(),
             audio_error: None,
+            network_error: None,
+            mdns_warning: None,
             clients: HashMap::new(),
             events: VecDeque::new(),
             next_event_id: 1,
@@ -269,21 +276,59 @@ impl HostEngine {
             return Ok(());
         }
 
-        let ctrl_listener = TcpListener::bind(("0.0.0.0", cfg.control_port))
-            .map_err(|e| format!("control TCP bind :{}: {e}", cfg.control_port))?;
-        ctrl_listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("control TCP nonblocking: {e}"))?;
+        let ctrl_listener = match TcpListener::bind(("0.0.0.0", cfg.control_port)) {
+            Ok(l) => l,
+            Err(e) => {
+                let msg = format!(
+                    "Could not bind TCP control port {} ({e}). Another Kantair Host instance may already be running.",
+                    cfg.control_port
+                );
+                self.running.store(false, Ordering::SeqCst);
+                if let Ok(mut st) = self.shared.lock() {
+                    st.network_error = Some(msg.clone());
+                    st.push_event("error", msg.clone());
+                }
+                return Err(msg);
+            }
+        };
+        if let Err(e) = ctrl_listener.set_nonblocking(true) {
+            let msg = format!("control TCP nonblocking failed: {e}");
+            self.running.store(false, Ordering::SeqCst);
+            if let Ok(mut st) = self.shared.lock() {
+                st.network_error = Some(msg.clone());
+                st.push_event("error", msg.clone());
+            }
+            return Err(msg);
+        }
         let actual_ctrl_port = ctrl_listener
             .local_addr()
             .map(|a| a.port())
             .unwrap_or(cfg.control_port);
 
-        let audio_sock = UdpSocket::bind(("0.0.0.0", cfg.audio_port))
-            .map_err(|e| format!("audio UDP bind :{}: {e}", cfg.audio_port))?;
-        audio_sock
-            .set_read_timeout(Some(Duration::from_millis(5)))
-            .map_err(|e| format!("audio UDP timeout: {e}"))?;
+        let audio_sock = match UdpSocket::bind(("0.0.0.0", cfg.audio_port)) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!(
+                    "Could not bind UDP audio port {} ({e}). Another Kantair Host instance may already be running.",
+                    cfg.audio_port
+                );
+                self.running.store(false, Ordering::SeqCst);
+                if let Ok(mut st) = self.shared.lock() {
+                    st.network_error = Some(msg.clone());
+                    st.push_event("error", msg.clone());
+                }
+                return Err(msg);
+            }
+        };
+        if let Err(e) = audio_sock.set_read_timeout(Some(Duration::from_millis(5))) {
+            let msg = format!("audio UDP timeout failed: {e}");
+            self.running.store(false, Ordering::SeqCst);
+            if let Ok(mut st) = self.shared.lock() {
+                st.network_error = Some(msg.clone());
+                st.push_event("error", msg.clone());
+            }
+            return Err(msg);
+        }
         let actual_audio_port = audio_sock
             .local_addr()
             .map(|a| a.port())
@@ -293,12 +338,20 @@ impl HostEngine {
             let mut st = self.shared.lock().unwrap();
             st.control_port = actual_ctrl_port;
             st.audio_port = actual_audio_port;
+            st.network_error = None;
         }
 
         if cfg.enable_audio_output {
             let rb = HeapRb::<f32>::new(OUTPUT_RING_SAMPLES);
             let (prod, cons) = rb.split();
-            match AudioOutputStream::start(cfg.output_device_id.as_deref(), cons) {
+            let shared_err = Arc::clone(&self.shared);
+            let on_err = Arc::new(move |err: String| {
+                if let Ok(mut st) = shared_err.lock() {
+                    st.audio_error = Some(err.clone());
+                    st.push_event("error", err);
+                }
+            });
+            match AudioOutputStream::start(cfg.output_device_id.as_deref(), cons, on_err) {
                 Ok(stream) => {
                     if let Ok(mut st) = self.shared.lock() {
                         st.output_device_name = stream.device_name.clone();
@@ -310,7 +363,8 @@ impl HostEngine {
                 Err(err) => {
                     if let Ok(mut st) = self.shared.lock() {
                         st.output_device_name = "Unavailable".to_string();
-                        st.audio_error = Some(err);
+                        st.audio_error = Some(err.clone());
+                        st.push_event("error", format!("Audio output failed: {err}"));
                     }
                 }
             }
@@ -325,10 +379,28 @@ impl HostEngine {
                 let st = self.shared.lock().unwrap();
                 (st.host_ip, st.pin.is_some())
             };
-            if let Ok(adv) =
-                MdnsAdvertiser::start(&cfg.display_name, ip, actual_ctrl_port, actual_audio_port, pin_req)
-            {
-                *self.mdns.lock().unwrap() = Some(adv);
+            match MdnsAdvertiser::start(
+                &cfg.display_name,
+                ip,
+                actual_ctrl_port,
+                actual_audio_port,
+                pin_req,
+            ) {
+                Ok(adv) => {
+                    *self.mdns.lock().unwrap() = Some(adv);
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.mdns_warning = None;
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut st) = self.shared.lock() {
+                        let msg = format!(
+                            "Auto-discovery (mDNS) could not start ({err}). Phones can still connect via QR code or IP."
+                        );
+                        st.mdns_warning = Some(msg.clone());
+                        st.push_event("warning", msg);
+                    }
+                }
             }
         }
 
@@ -562,7 +634,20 @@ impl HostEngine {
     pub fn set_output_device(&self, device_id: Option<String>) -> Result<(), String> {
         let rb = HeapRb::<f32>::new(OUTPUT_RING_SAMPLES);
         let (prod, cons) = rb.split();
-        let stream = AudioOutputStream::start(device_id.as_deref(), cons)?;
+        let shared_err = Arc::clone(&self.shared);
+        let on_err = Arc::new(move |err: String| {
+            if let Ok(mut st) = shared_err.lock() {
+                st.audio_error = Some(err.clone());
+                st.push_event("error", err);
+            }
+        });
+        let stream = AudioOutputStream::start(device_id.as_deref(), cons, on_err).map_err(|err| {
+            if let Ok(mut st) = self.shared.lock() {
+                st.audio_error = Some(err.clone());
+                st.push_event("error", err.clone());
+            }
+            err
+        })?;
         let name = stream.device_name.clone();
         *self.out_stream.lock().unwrap() = Some(stream);
         *self.out_producer.lock().unwrap() = Some(prod);
@@ -671,6 +756,7 @@ impl HostEngine {
                     rtt_ms: c.rtt_ms,
                     packets_received: c.packets_received,
                     packets_lost: jstats.concealed_missing + jstats.dropped_late,
+                    resync_count: jstats.resync_count,
                 }
             })
             .collect();
@@ -688,6 +774,8 @@ impl HostEngine {
             jitter_preset: st.jitter_preset,
             output_device_name: st.output_device_name.clone(),
             audio_error: st.audio_error.clone(),
+            network_error: st.network_error.clone(),
+            mdns_warning: st.mdns_warning.clone(),
             pin_enabled: st.pin.is_some(),
             pin: st.pin.clone(),
             pairing_uri,
@@ -1061,7 +1149,13 @@ impl MicEngine {
         let (prod, mut cons) = rb.split();
         let mut audio_warning: Option<String> = None;
         if !req.test_tone {
-            match AudioInputStream::start(None, prod) {
+            let shared_err = Arc::clone(&self.shared);
+            let on_err = Arc::new(move |err: String| {
+                if let Ok(mut st) = shared_err.lock() {
+                    st.error = Some(err);
+                }
+            });
+            match AudioInputStream::start(None, prod, on_err) {
                 Ok(stream) => {
                     *self.in_stream.lock().unwrap() = Some(stream);
                 }
@@ -1280,6 +1374,8 @@ impl MicEngine {
                     let mut pkt = [0u8; MAX_PACKET_LEN];
                     let mut seq_num: u32 = 0;
                     let mut phase = 0.0f32;
+                    let mut last_udp_err_at: Option<Instant> = None;
+                    let mut had_udp_err = false;
                     let frame_dur = Duration::from_millis(5);
                     let mut next_tick = Instant::now() + frame_dur;
 
@@ -1365,15 +1461,37 @@ impl MicEngine {
                         };
                         if let Ok(total) = encode_packet(&hdr, &payload[..payload_len], &mut pkt) {
                             let dest = tx_audio_addr.lock().ok().map(|g| *g);
-                            if let Some(addr) = dest {
-                                let _ = udp.send_to(&pkt[..total], addr);
+                            let send_res = if let Some(addr) = dest {
+                                udp.send_to(&pkt[..total], addr)
                             } else {
-                                let _ = udp.send(&pkt[..total]);
-                            }
-                            seq_num = seq_num.wrapping_add(1) & kantair_protocol::MAX_SEQ_NUM;
-                            if let Ok(mut st) = shared_tx.lock() {
-                                st.level = peak;
-                                st.packets_sent += 1;
+                                udp.send(&pkt[..total])
+                            };
+                            match send_res {
+                                Ok(_) => {
+                                    seq_num = seq_num.wrapping_add(1) & kantair_protocol::MAX_SEQ_NUM;
+                                    if let Ok(mut st) = shared_tx.lock() {
+                                        st.level = peak;
+                                        st.packets_sent += 1;
+                                        if had_udp_err {
+                                            st.error = None;
+                                            had_udp_err = false;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let should_log = last_udp_err_at
+                                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                        .unwrap_or(true);
+                                    if should_log {
+                                        last_udp_err_at = Some(Instant::now());
+                                        had_udp_err = true;
+                                        if let Ok(mut st) = shared_tx.lock() {
+                                            st.error = Some(format!(
+                                                "UDP audio send error: {e} (check Wi-Fi connection)"
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1497,52 +1615,77 @@ fn attempt_reconnect(
 
         let mut tcp = match TcpStream::connect_timeout(&ctrl_addr, Duration::from_secs(3)) {
             Ok(s) => s,
-            Err(_) => continue,
+            Err(e) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.error = Some(format!("Reconnect #{attempt} failed: {e}"));
+                }
+                continue;
+            }
         };
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
         let _ = tcp.set_nodelay(true);
 
-        if write_control_msg(
+        if let Err(e) = write_control_msg(
             &mut tcp,
             &ControlMessage::Hello {
                 client_name: client_name.to_string(),
                 pin: pin.filter(|p| !p.trim().is_empty()).map(|p| p.to_string()),
                 preferred_codec: codec,
             },
-        )
-        .is_err()
-        {
+        ) {
+            if let Ok(mut st) = shared.lock() {
+                st.error = Some(format!("Reconnect #{attempt} handshake send failed: {e}"));
+            }
             continue;
         }
 
         let mut reader = match tcp.try_clone() {
             Ok(s) => BufReader::new(s),
-            Err(_) => continue,
+            Err(e) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.error = Some(format!("Reconnect #{attempt} stream clone failed: {e}"));
+                }
+                continue;
+            }
         };
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
+        if let Err(e) = reader.read_line(&mut line) {
+            if let Ok(mut st) = shared.lock() {
+                st.error = Some(format!("Reconnect #{attempt} response timed out: {e}"));
+            }
             continue;
         }
-        if let Ok(ControlMessage::Welcome {
-            client_id,
-            audio_port,
-            active_codec,
-            ..
-        }) = serde_json::from_str::<ControlMessage>(line.trim())
-        {
-            let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));
-            if let Ok(mut st) = shared.lock() {
-                st.connected = true;
-                st.status = "Connected".to_string();
-                st.error = None;
-                st.kicked = false;
-                st.disconnect_reason = None;
-                st.reconnect_attempt = 0;
-                st.client_id = Some(client_id);
-                st.active_codec = active_codec;
-                st.dirty_update = true;
+        match serde_json::from_str::<ControlMessage>(line.trim()) {
+            Ok(ControlMessage::Welcome {
+                client_id,
+                audio_port,
+                active_codec,
+                ..
+            }) => {
+                let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));
+                if let Ok(mut st) = shared.lock() {
+                    st.connected = true;
+                    st.status = "Connected".to_string();
+                    st.error = None;
+                    st.kicked = false;
+                    st.disconnect_reason = None;
+                    st.reconnect_attempt = 0;
+                    st.client_id = Some(client_id);
+                    st.active_codec = active_codec;
+                    st.dirty_update = true;
+                }
+                return Some((tcp, reader, client_id, audio_port));
             }
-            return Some((tcp, reader, client_id, audio_port));
+            Ok(ControlMessage::Rejected { reason }) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.connected = false;
+                    st.status = "Rejected".to_string();
+                    st.error = Some(reason);
+                    st.reconnect_attempt = 0;
+                }
+                return None;
+            }
+            _ => {}
         }
     }
     None

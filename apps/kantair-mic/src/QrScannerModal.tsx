@@ -4,9 +4,14 @@ import jsQR from 'jsqr';
 interface QrScannerModalProps {
   onDetected: (uri: string) => void;
   onClose: () => void;
+  nativeFallbackReason?: string | null;
 }
 
-export const QrScannerModal: React.FC<QrScannerModalProps> = ({ onDetected, onClose }) => {
+export const QrScannerModal: React.FC<QrScannerModalProps> = ({
+  onDetected,
+  onClose,
+  nativeFallbackReason,
+}) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -155,7 +160,14 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({ onDetected, onCl
         </div>
 
         {error ? (
-          <p className="mic-error">{error}</p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <p className="mic-error">{error}</p>
+            {nativeFallbackReason && (
+              <p className="mono" style={{ margin: 0, fontSize: 10.5, color: 'var(--text-muted)', wordBreak: 'break-word' }}>
+                Native scanner note: {nativeFallbackReason}
+              </p>
+            )}
+          </div>
         ) : (
           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)', textAlign: 'center' }}>
             Point your camera at the QR code shown inside <strong>Kantair Host</strong>.

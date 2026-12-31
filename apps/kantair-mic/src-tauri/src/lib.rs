@@ -8,6 +8,7 @@ use tauri::State;
 struct MicState {
     engine: Arc<MicEngine>,
     browser: Option<Arc<MdnsBrowser>>,
+    mdns_warning: Option<String>,
 }
 
 fn parse_codec(codec: &str) -> Result<CodecKind, String> {
@@ -30,6 +31,11 @@ fn list_discovered_hosts(state: State<'_, MicState>) -> Vec<DiscoveredHost> {
         .as_ref()
         .map(|b| b.list())
         .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_mdns_warning(state: State<'_, MicState>) -> Option<String> {
+    state.mdns_warning.clone()
 }
 
 #[tauri::command]
@@ -105,17 +111,30 @@ fn clear_mic_notice(state: State<'_, MicState>) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(MicEngine::new());
-    let browser = MdnsBrowser::start().ok().map(Arc::new);
+    let (browser, mdns_warning) = match MdnsBrowser::start() {
+        Ok(b) => (Some(Arc::new(b)), None),
+        Err(err) => (
+            None,
+            Some(format!(
+                "Auto-discovery (mDNS) unavailable ({err}). Use Scan QR or manual Host IP."
+            )),
+        ),
+    };
 
     let builder = tauri::Builder::default();
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
 
     builder
-        .manage(MicState { engine, browser })
+        .manage(MicState {
+            engine,
+            browser,
+            mdns_warning,
+        })
         .invoke_handler(tauri::generate_handler![
             get_mic_snapshot,
             list_discovered_hosts,
+            get_mdns_warning,
             connect_host,
             connect_pairing_uri,
             disconnect_host,

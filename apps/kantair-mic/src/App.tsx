@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core';
 import {
   AlertBanner,
+  DiagnosticEntry,
+  DiagnosticsModal,
   FeedbackTone,
   Icon,
   SpatialOrb,
@@ -121,20 +123,73 @@ export const App: React.FC = () => {
   const [connecting, setConnecting] = useState(false);
   const [pttHeld, setPttHeld] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [diagLog, setDiagLog] = useState<DiagnosticEntry[]>([]);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [mdnsWarning, setMdnsWarning] = useState<string | null>(null);
+  const [nativeScanReason, setNativeScanReason] = useState<string | null>(null);
   const prevConnectedRef = useRef(false);
   const prevKickedRef = useRef(false);
+  const prevErrorRef = useRef<string | null>(null);
 
   const effectiveMuted = snapshot.pttMode ? !pttHeld : snapshot.muted;
   const isLive = snapshot.connected && !effectiveMuted;
   const isReconnecting = snapshot.status.toLowerCase().includes('reconnect');
 
-  const pushToast = useCallback((tone: FeedbackTone, message: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-2), { id, tone, message }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
-  }, []);
+  const recordLog = useCallback(
+    (tone: FeedbackTone, source: string, message: string, details?: string) => {
+      const entry: DiagnosticEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: new Date().toLocaleTimeString(),
+        tone,
+        source,
+        message,
+        details,
+      };
+      setDiagLog((prev) => [...prev.slice(-49), entry]);
+    },
+    [],
+  );
+
+  const pushToast = useCallback(
+    (tone: FeedbackTone, message: string, details?: string) => {
+      recordLog(tone, 'mic', message, details);
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-2), { id, tone, message }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4200);
+    },
+    [recordLog],
+  );
+
+  useEffect(() => {
+    invoke<string | null>('get_mdns_warning')
+      .then((w) => {
+        if (w) {
+          setMdnsWarning(w);
+          recordLog('warning', 'mdns', w);
+        }
+      })
+      .catch(() => {});
+  }, [recordLog]);
+
+  useEffect(() => {
+    const onErr = (ev: ErrorEvent) => {
+      recordLog('error', 'window', ev.message || 'Uncaught runtime error', ev.error?.stack);
+      setConnectError(ev.message || 'Unexpected runtime error');
+    };
+    const onRej = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason);
+      recordLog('error', 'promise', reason, ev.reason?.stack);
+      setConnectError(`Unhandled error: ${reason}`);
+    };
+    window.addEventListener('error', onErr);
+    window.addEventListener('unhandledrejection', onRej);
+    return () => {
+      window.removeEventListener('error', onErr);
+      window.removeEventListener('unhandledrejection', onRej);
+    };
+  }, [recordLog]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -194,6 +249,10 @@ export const App: React.FC = () => {
           } else if (snap.connected && !prevConnectedRef.current) {
             pushToast('success', `Connected to ${snap.hostIp ?? 'Host'}`);
           }
+          if (snap.error && snap.error !== prevErrorRef.current) {
+            recordLog('error', 'engine', snap.error);
+          }
+          prevErrorRef.current = snap.error;
           prevConnectedRef.current = snap.connected;
           prevKickedRef.current = snap.kicked;
         })
@@ -302,12 +361,14 @@ export const App: React.FC = () => {
       }
       return;
     } catch (nativeErr) {
-      const msg = String(nativeErr).toLowerCase();
+      const msg = String(nativeErr);
+      recordLog('warning', 'qr-native', `Native QR scanner error: ${msg}`);
       // User explicitly cancelled the native camera screen — do not open fallback modal.
-      if (msg.includes('cancel')) {
+      if (msg.toLowerCase().includes('cancel')) {
         return;
       }
       // On desktop preview or when plugin is unsupported, fall back to browser jsQR modal.
+      setNativeScanReason(msg);
       setShowScanner(true);
     }
   };
@@ -346,11 +407,19 @@ export const App: React.FC = () => {
     invoke('set_mic_muted', { muted: !held }).catch(() => {});
   };
 
+  const handleCopyText = (text: string, label: string) => {
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => pushToast('success', `${label} copied`))
+      .catch(() => pushToast('error', 'Clipboard unavailable'));
+  };
+
   const statusDotClass = snapshot.kicked
     ? 'status-dot--error'
     : isLive
       ? 'status-dot--live'
       : '';
+  const errorCount = diagLog.filter((d) => d.tone === 'error').length;
 
   return (
     <div className="mic-shell">
@@ -442,7 +511,27 @@ export const App: React.FC = () => {
             tone="error"
             title="Connection / Mic Error"
             message={connectError ?? snapshot.error ?? ''}
+            details={
+              connectError && snapshot.error && connectError !== snapshot.error
+                ? snapshot.error
+                : undefined
+            }
+            onCopy={() =>
+              handleCopyText(
+                `${connectError ?? ''}\n${snapshot.error ?? ''}`.trim(),
+                'Error details',
+              )
+            }
             onDismiss={handleDismissNotice}
+          />
+        )}
+
+        {mdnsWarning && !snapshot.connected && (
+          <AlertBanner
+            tone="warning"
+            title="Auto-Discovery Unavailable"
+            message={mdnsWarning}
+            onDismiss={() => setMdnsWarning(null)}
           />
         )}
       </div>
@@ -694,21 +783,54 @@ export const App: React.FC = () => {
 
         <div className="mic-row">
           <span className="mono" style={{ fontSize: 11.5 }}>
-            {(snapshot.sampleRateHz / 1000).toFixed(0)} kHz · {snapshot.frameSamples5ms} samp
+            {(snapshot.sampleRateHz / 1000).toFixed(0)} kHz · {snapshot.activeCodec.toUpperCase()}
           </span>
-          <span className="mono" style={{ fontSize: 11.5 }}>
-            {snapshot.activeCodec.toUpperCase()}
-          </span>
+          <button
+            type="button"
+            className="glass-button"
+            style={{
+              minHeight: 36,
+              padding: '4px 10px',
+              fontSize: 12,
+              ...(errorCount > 0
+                ? { borderColor: 'rgba(239, 68, 68, 0.55)', color: 'var(--vu-clip)' }
+                : undefined),
+            }}
+            onClick={() => setShowDiagnostics(true)}
+          >
+            <Icon name={errorCount > 0 ? 'alert' : 'info'} size={14} />
+            Logs{errorCount > 0 ? ` (${errorCount})` : ''}
+          </button>
         </div>
       </footer>
 
       {showScanner && (
         <QrScannerModal
+          nativeFallbackReason={nativeScanReason}
           onDetected={(uri) => {
             setShowScanner(false);
             void handleConnectUri(uri);
           }}
           onClose={() => setShowScanner(false)}
+        />
+      )}
+
+      {showDiagnostics && (
+        <DiagnosticsModal
+          title="Kantair Mic"
+          summary={{
+            Version: '0.2.0-beta.2',
+            Status: snapshot.status,
+            Host: snapshot.hostIp ?? 'None',
+            Codec: snapshot.activeCodec,
+            RTT: snapshot.rttMs > 0 ? `${snapshot.rttMs.toFixed(1)} ms` : '—',
+            PacketsSent: snapshot.packetsSent,
+            Kicked: snapshot.kicked,
+            AutoReconnect: autoReconnect,
+          }}
+          entries={diagLog}
+          onClear={() => setDiagLog([])}
+          onClose={() => setShowDiagnostics(false)}
         />
       )}
 

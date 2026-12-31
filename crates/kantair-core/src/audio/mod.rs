@@ -1,10 +1,16 @@
 //! Cross-platform audio stream configuration, device enumeration, and lock-free `cpal` I/O.
 
+use std::sync::Arc;
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use serde::{Deserialize, Serialize};
+
+/// Callback invoked when the underlying OS audio stream encounters a runtime error
+/// (device unplugged, WASAPI invalidated, AAudio disconnected, etc.).
+pub type AudioErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Standard Kantair internal sample rate (matches Android AAudio & Windows WASAPI defaults).
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
@@ -152,7 +158,11 @@ pub struct AudioOutputStream {
 }
 
 impl AudioOutputStream {
-    pub fn start(device_id: Option<&str>, consumer: HeapCons<f32>) -> Result<Self, String> {
+    pub fn start(
+        device_id: Option<&str>,
+        consumer: HeapCons<f32>,
+        on_error: AudioErrorCallback,
+    ) -> Result<Self, String> {
         let device = find_output_device(device_id)?;
         let dev_name = device_name(&device);
         let supported = device
@@ -174,8 +184,9 @@ impl AudioOutputStream {
             buffer_size: BufferSize::Default,
         };
 
-        let err_fn = |err| {
-            let _ = err;
+        let err_cb = Arc::clone(&on_error);
+        let err_fn = move |err: cpal::Error| {
+            err_cb(format!("Audio output error: {err}"));
         };
 
         let stream = match sample_format {
@@ -188,6 +199,7 @@ impl AudioOutputStream {
                     preferred_cfg,
                     fallback_cfg,
                     consumer,
+                    on_error,
                 );
             }
             SampleFormat::I16 => {
@@ -216,6 +228,7 @@ fn build_f32_output(
     preferred_cfg: StreamConfig,
     fallback_cfg: StreamConfig,
     mut consumer: HeapCons<f32>,
+    on_error: AudioErrorCallback,
 ) -> Result<AudioOutputStream, String> {
     let channels = channels_u16 as usize;
     let ratio = (SAMPLE_RATE_HZ as f64) / (device_rate.max(1) as f64);
@@ -224,6 +237,7 @@ fn build_f32_output(
         let mut frac = 0.0f64;
         let mut cur = 0.0f32;
         let mut next = 0.0f32;
+        let err_cb = Arc::clone(&on_error);
         device.build_output_stream(
             cfg,
             move |data: &mut [f32], _| {
@@ -245,7 +259,9 @@ fn build_f32_output(
                     }
                 }
             },
-            |_err| {},
+            move |err| {
+                err_cb(format!("Audio output error: {err}"));
+            },
             None,
         )
     };
@@ -336,7 +352,11 @@ pub struct AudioInputStream {
 }
 
 impl AudioInputStream {
-    pub fn start(device_id: Option<&str>, mut producer: HeapProd<f32>) -> Result<Self, String> {
+    pub fn start(
+        device_id: Option<&str>,
+        mut producer: HeapProd<f32>,
+        on_error: AudioErrorCallback,
+    ) -> Result<Self, String> {
         let device = find_input_device(device_id)?;
         let dev_name = device_name(&device);
         let supported = device
@@ -356,6 +376,7 @@ impl AudioInputStream {
         let stream = match sample_format {
             SampleFormat::F32 => {
                 let mut accum = 0.0f64;
+                let err_cb = Arc::clone(&on_error);
                 device
                     .build_input_stream(
                         cfg,
@@ -374,13 +395,16 @@ impl AudioInputStream {
                                 }
                             }
                         },
-                        |_err| {},
+                        move |err| {
+                            err_cb(format!("Microphone stream error: {err}"));
+                        },
                         None,
                     )
                     .map_err(|e| format!("failed to build f32 input stream: {e}"))?
             }
             SampleFormat::I16 => {
                 let mut accum = 0.0f64;
+                let err_cb = Arc::clone(&on_error);
                 device
                     .build_input_stream(
                         cfg,
@@ -402,7 +426,9 @@ impl AudioInputStream {
                                 }
                             }
                         },
-                        |_err| {},
+                        move |err| {
+                            err_cb(format!("Microphone stream error: {err}"));
+                        },
                         None,
                     )
                     .map_err(|e| format!("failed to build i16 input stream: {e}"))?
