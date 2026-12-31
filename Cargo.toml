@@ -12,6 +12,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Emmanuel Tamboong"]
+repository = "https://github.com/thisisemman-22/Kantair"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

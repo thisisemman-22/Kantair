@@ -4,6 +4,10 @@
   "version": "0.1.0",
   "description": "Open-source, ultra-low-latency wireless karaoke microphone and mixer built with Tauri v2 and Rust.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thisisemman-22/Kantair.git"
+  },
   "workspaces": [
     "packages/*",
     "apps/*"

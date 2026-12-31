@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "Kantair Mic Android (+ future iOS) wireless microphone Tauri v2 app."
 
 [lib]
