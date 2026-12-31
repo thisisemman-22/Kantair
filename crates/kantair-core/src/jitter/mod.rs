@@ -125,6 +125,16 @@ impl JitterBuffer {
         self.stats
     }
 
+    /// Dynamically adjust target buffering depth in frames (clamped to buffer capacity).
+    pub fn set_target_frames(&mut self, target_frames: usize) {
+        let clamped = target_frames.clamp(1, self.slots.len() - 1);
+        self.target_frames = clamped;
+        self.stats.target_frames = clamped;
+        if !self.primed && self.stats.buffered_frames >= self.target_frames {
+            self.primed = true;
+        }
+    }
+
     fn clear_slots(&mut self) {
         for slot in &mut self.slot_seqs {
             *slot = None;
@@ -172,5 +182,9 @@ mod tests {
         // Late frame 9 is dropped
         jb.push(9, &[0.2; 4]);
         assert_eq!(jb.stats().dropped_late, 1);
+
+        // Live target preset update
+        jb.set_target_frames(4);
+        assert_eq!(jb.stats().target_frames, 4);
     }
 }

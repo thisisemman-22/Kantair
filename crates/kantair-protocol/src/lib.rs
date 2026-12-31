@@ -295,6 +295,37 @@ impl PairingUri {
     }
 }
 
+/// Jitter buffer target preset balancing latency against Wi-Fi packet jitter resilience.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum JitterPreset {
+    /// 1 frame (5 ms) — clean 5 GHz Wi-Fi, minimum possible delay.
+    UltraLow,
+    /// 2 frames (10 ms) — recommended default for home Wi-Fi.
+    #[default]
+    Balanced,
+    /// 4 frames (20 ms) — resilient for crowded 2.4 GHz or multi-mic party Wi-Fi.
+    PartyWifi,
+}
+
+impl JitterPreset {
+    pub const fn target_frames(self) -> usize {
+        match self {
+            Self::UltraLow => 1,
+            Self::Balanced => 2,
+            Self::PartyWifi => 4,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UltraLow => "Ultra-Low (5 ms)",
+            Self::Balanced => "Balanced (10 ms)",
+            Self::PartyWifi => "Party Wi-Fi (20 ms)",
+        }
+    }
+}
+
 /// Newline-delimited JSON control messages exchanged over the TCP control port.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -328,6 +359,8 @@ pub enum ControlMessage {
         input_gain_db: f32,
         muted: bool,
         ptt_mode: bool,
+        #[serde(default)]
+        rtt_ms: Option<f32>,
     },
     Goodbye {
         client_id: u8,
@@ -465,6 +498,7 @@ mod tests {
                 input_gain_db: 3.5,
                 muted: false,
                 ptt_mode: true,
+                rtt_ms: Some(12.4),
             },
             ControlMessage::Goodbye { client_id: 2 },
         ];
@@ -475,5 +509,14 @@ mod tests {
                 serde_json::from_str(&json).expect("deserialize ControlMessage");
             assert_eq!(decoded, msg);
         }
+
+        // Verify backwards compatibility when rtt_ms is omitted.
+        let legacy = r#"{"type":"clientUpdate","client_id":2,"input_gain_db":0.0,"muted":false,"ptt_mode":false}"#;
+        let parsed: ControlMessage = serde_json::from_str(legacy).expect("legacy clientUpdate");
+        assert!(matches!(parsed, ControlMessage::ClientUpdate { rtt_ms: None, .. }));
+
+        assert_eq!(JitterPreset::UltraLow.target_frames(), 1);
+        assert_eq!(JitterPreset::Balanced.target_frames(), 2);
+        assert_eq!(JitterPreset::PartyWifi.target_frames(), 4);
     }
 }

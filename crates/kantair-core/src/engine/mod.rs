@@ -9,8 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kantair_protocol::{
-    decode_packet, encode_packet, AudioPacketHeader, CodecKind, ControlMessage, PacketFlags,
-    PairingUri, DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT, MAX_PACKET_LEN, MDNS_SERVICE_TYPE,
+    decode_packet, encode_packet, AudioPacketHeader, CodecKind, ControlMessage, JitterPreset,
+    PacketFlags, PairingUri, DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT, MAX_PACKET_LEN,
+    MDNS_SERVICE_TYPE,
 };
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::HeapRb;
@@ -69,6 +70,7 @@ pub struct HostSnapshot {
     pub sample_rate_hz: u32,
     pub frame_samples_5ms: usize,
     pub active_codec: CodecKind,
+    pub jitter_preset: JitterPreset,
     pub output_device_name: String,
     pub audio_error: Option<String>,
     pub pin_enabled: bool,
@@ -106,6 +108,7 @@ struct HostSharedState {
     control_port: u16,
     audio_port: u16,
     active_codec: CodecKind,
+    jitter_preset: JitterPreset,
     pin: Option<String>,
     master: MasterBus,
     master_peak: f32,
@@ -174,6 +177,7 @@ impl HostEngine {
             control_port,
             audio_port,
             active_codec: CodecKind::Pcm16,
+            jitter_preset: JitterPreset::Balanced,
             pin: None,
             master: MasterBus::new(SAMPLE_RATE_HZ as f32),
             master_peak: 0.0,
@@ -390,10 +394,18 @@ impl HostEngine {
                                 let now = Instant::now();
                                 st.clients.retain(|_, c| now.duration_since(c.last_seen) < Duration::from_secs(12));
 
+                                let active_codec = st.active_codec;
                                 for slot in st.clients.values_mut() {
-                                    let _delivered = slot.jitter.pop(&mut ch_buf);
+                                    let delivered = slot.jitter.pop(&mut ch_buf);
                                     if slot.remote_muted {
                                         ch_buf.fill(0.0);
+                                    } else if !delivered
+                                        && slot.packets_received > 0
+                                        && active_codec == CodecKind::Opus
+                                    {
+                                        if let Some(opus) = slot.opus.as_mut() {
+                                            let _ = opus.decode_plc(&mut ch_buf);
+                                        }
                                     }
                                     let meter = slot.strip.process_frame(&mut ch_buf);
                                     slot.peak = meter.peak;
@@ -455,6 +467,16 @@ impl HostEngine {
     pub fn set_codec(&self, codec: CodecKind) {
         if let Ok(mut st) = self.shared.lock() {
             st.active_codec = codec;
+        }
+    }
+
+    pub fn set_jitter_preset(&self, preset: JitterPreset) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.jitter_preset = preset;
+            let frames = preset.target_frames();
+            for slot in st.clients.values_mut() {
+                slot.jitter.set_target_frames(frames);
+            }
         }
     }
 
@@ -548,6 +570,7 @@ impl HostEngine {
             sample_rate_hz: SAMPLE_RATE_HZ,
             frame_samples_5ms: FRAME_SAMPLES_5MS,
             active_codec: st.active_codec,
+            jitter_preset: st.jitter_preset,
             output_device_name: st.output_device_name.clone(),
             audio_error: st.audio_error.clone(),
             pin_enabled: st.pin.is_some(),
@@ -651,6 +674,7 @@ fn handle_client_control(
                         input_gain_db,
                         muted,
                         ptt_mode,
+                        rtt_ms,
                     } => {
                         if let Ok(mut st) = shared.lock() {
                             if let Some(slot) = st.clients.get_mut(&client_id) {
@@ -658,6 +682,9 @@ fn handle_client_control(
                                 slot.strip.input_gain = db_to_linear(input_gain_db.clamp(-12.0, 18.0));
                                 slot.remote_muted = muted;
                                 slot.ptt_mode = ptt_mode;
+                                if let Some(rtt) = rtt_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+                                    slot.rtt_ms = rtt;
+                                }
                             }
                         }
                     }
@@ -701,7 +728,7 @@ fn register_slot(
         name: display_name,
         remote_ip: addr.ip().to_string(),
         strip: ChannelStrip::new(SAMPLE_RATE_HZ as f32),
-        jitter: JitterBuffer::new(16, FRAME_SAMPLES_5MS, 2),
+        jitter: JitterBuffer::new(16, FRAME_SAMPLES_5MS, st.jitter_preset.target_frames()),
         opus: None,
         gate_threshold_db: -42.0,
         remote_muted: false,
@@ -740,6 +767,7 @@ pub struct ConnectRequest {
     pub pin: Option<String>,
     pub codec: CodecKind,
     pub test_tone: bool,
+    pub auto_reconnect: bool,
 }
 
 /// Live Mic runtime snapshot polled by the Mic UI.
@@ -758,6 +786,7 @@ pub struct MicSnapshot {
     pub level: f32,
     pub rtt_ms: f32,
     pub packets_sent: u64,
+    pub auto_reconnect: bool,
     pub sample_rate_hz: u32,
     pub frame_samples_5ms: usize,
     pub default_audio_port: u16,
@@ -777,6 +806,7 @@ struct MicSharedState {
     level: f32,
     rtt_ms: f32,
     packets_sent: u64,
+    auto_reconnect: bool,
     dirty_update: bool,
 }
 
@@ -810,6 +840,7 @@ impl MicEngine {
                 level: 0.0,
                 rtt_ms: 0.0,
                 packets_sent: 0,
+                auto_reconnect: true,
                 dirty_update: false,
             })),
             running: Arc::new(AtomicBool::new(false)),
@@ -837,7 +868,7 @@ impl MicEngine {
             &mut tcp,
             &ControlMessage::Hello {
                 client_name: req.client_name.clone(),
-                pin: req.pin.filter(|p| !p.trim().is_empty()),
+                pin: req.pin.clone().filter(|p| !p.trim().is_empty()),
                 preferred_codec: req.codec,
             },
         )
@@ -902,30 +933,67 @@ impl MicEngine {
             st.active_codec = active_codec;
             st.rtt_ms = 0.0;
             st.packets_sent = 0;
+            st.auto_reconnect = req.auto_reconnect;
         }
         self.running.store(true, Ordering::SeqCst);
 
         let mut threads = self.threads.lock().unwrap();
         let origin = Instant::now();
+        let shared_client_id = Arc::new(std::sync::atomic::AtomicU8::new(client_id));
+        let shared_audio_addr = Arc::new(Mutex::new(audio_addr));
 
-        // Thread 1: Control Ping / ClientUpdate loop
+        // Thread 1: Control Ping / ClientUpdate / Auto-Reconnect loop
         let running_ctrl = Arc::clone(&self.running);
         let shared_ctrl = Arc::clone(&self.shared);
+        let ctrl_client_id = Arc::clone(&shared_client_id);
+        let ctrl_audio_addr = Arc::clone(&shared_audio_addr);
+        let reconnect_name = req.client_name.clone();
+        let reconnect_pin = req.pin.clone();
+        let reconnect_codec = req.codec;
+        let auto_reconnect = req.auto_reconnect;
         threads.push(
             thread::Builder::new()
                 .name("kantair-mic-ctrl".to_string())
                 .spawn(move || {
-                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut tcp = tcp;
+                    let mut reader = reader;
+                    let mut current_cid = client_id;
                     let mut last_ping = Instant::now() - Duration::from_secs(1);
                     let mut line = String::new();
-                    while running_ctrl.load(Ordering::Relaxed) {
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));
+
+                    'outer: while running_ctrl.load(Ordering::Relaxed) {
                         if last_ping.elapsed() >= Duration::from_secs(1) {
                             let ping = ControlMessage::Ping {
-                                client_id,
+                                client_id: current_cid,
                                 sent_us: now_us(origin),
                             };
                             if write_control_msg(&mut tcp, &ping).is_err() {
-                                break;
+                                if !auto_reconnect || !running_ctrl.load(Ordering::Relaxed) {
+                                    break 'outer;
+                                }
+                                if let Some((new_tcp, new_reader, new_cid, new_audio_port)) =
+                                    attempt_reconnect(
+                                        ctrl_addr,
+                                        &reconnect_name,
+                                        reconnect_pin.as_deref(),
+                                        reconnect_codec,
+                                        &running_ctrl,
+                                        &shared_ctrl,
+                                    )
+                                {
+                                    tcp = new_tcp;
+                                    reader = new_reader;
+                                    current_cid = new_cid;
+                                    ctrl_client_id.store(new_cid, Ordering::SeqCst);
+                                    if let Ok(mut addr_g) = ctrl_audio_addr.lock() {
+                                        *addr_g = SocketAddr::new(target_ip, new_audio_port);
+                                    }
+                                    last_ping = Instant::now() - Duration::from_secs(1);
+                                    continue;
+                                } else {
+                                    break 'outer;
+                                }
                             }
                             last_ping = Instant::now();
                         }
@@ -935,10 +1003,15 @@ impl MicEngine {
                             if st.dirty_update {
                                 st.dirty_update = false;
                                 Some(ControlMessage::ClientUpdate {
-                                    client_id,
+                                    client_id: current_cid,
                                     input_gain_db: st.gain_trim_db,
                                     muted: st.muted,
                                     ptt_mode: st.ptt_mode,
+                                    rtt_ms: if st.rtt_ms > 0.0 {
+                                        Some(st.rtt_ms)
+                                    } else {
+                                        None
+                                    },
                                 })
                             } else {
                                 None
@@ -950,21 +1023,61 @@ impl MicEngine {
 
                         line.clear();
                         match reader.read_line(&mut line) {
-                            Ok(0) => break,
+                            Ok(0) => {
+                                if !auto_reconnect || !running_ctrl.load(Ordering::Relaxed) {
+                                    break 'outer;
+                                }
+                                if let Some((new_tcp, new_reader, new_cid, new_audio_port)) =
+                                    attempt_reconnect(
+                                        ctrl_addr,
+                                        &reconnect_name,
+                                        reconnect_pin.as_deref(),
+                                        reconnect_codec,
+                                        &running_ctrl,
+                                        &shared_ctrl,
+                                    )
+                                {
+                                    tcp = new_tcp;
+                                    reader = new_reader;
+                                    current_cid = new_cid;
+                                    ctrl_client_id.store(new_cid, Ordering::SeqCst);
+                                    if let Ok(mut addr_g) = ctrl_audio_addr.lock() {
+                                        *addr_g = SocketAddr::new(target_ip, new_audio_port);
+                                    }
+                                    last_ping = Instant::now() - Duration::from_secs(1);
+                                } else {
+                                    break 'outer;
+                                }
+                            }
                             Ok(_) => {
                                 if let Ok(ControlMessage::Pong { sent_us, .. }) =
                                     serde_json::from_str::<ControlMessage>(line.trim())
                                 {
                                     let rtt_us = now_us(origin).saturating_sub(sent_us);
-                                    if let Ok(mut st) = shared_ctrl.lock() {
-                                        st.rtt_ms = (rtt_us as f32) / 1000.0;
-                                    }
+                                    let rtt_ms = (rtt_us as f32) / 1000.0;
+                                    let sync_msg = {
+                                        let mut st = shared_ctrl.lock().unwrap();
+                                        st.rtt_ms = rtt_ms;
+                                        ControlMessage::ClientUpdate {
+                                            client_id: current_cid,
+                                            input_gain_db: st.gain_trim_db,
+                                            muted: st.muted,
+                                            ptt_mode: st.ptt_mode,
+                                            rtt_ms: Some(rtt_ms),
+                                        }
+                                    };
+                                    let _ = write_control_msg(&mut tcp, &sync_msg);
                                 }
                             }
                             Err(_) => {}
                         }
                     }
-                    let _ = write_control_msg(&mut tcp, &ControlMessage::Goodbye { client_id });
+                    let _ = write_control_msg(
+                        &mut tcp,
+                        &ControlMessage::Goodbye {
+                            client_id: current_cid,
+                        },
+                    );
                     if let Ok(mut st) = shared_ctrl.lock() {
                         if running_ctrl.load(Ordering::Relaxed) {
                             st.connected = false;
@@ -978,6 +1091,8 @@ impl MicEngine {
         // Thread 2: 5 ms Capture -> Gain Trim -> Encode -> UDP TX
         let running_tx = Arc::clone(&self.running);
         let shared_tx = Arc::clone(&self.shared);
+        let tx_client_id = Arc::clone(&shared_client_id);
+        let tx_audio_addr = Arc::clone(&shared_audio_addr);
         let test_tone = req.test_tone;
         threads.push(
             thread::Builder::new()
@@ -1045,12 +1160,17 @@ impl MicEngine {
                                 muted,
                                 silence: peak < 1e-4,
                             },
-                            client_id,
+                            client_id: tx_client_id.load(Ordering::Relaxed),
                             seq_num,
                             timestamp_us: now_us(origin) as u32,
                         };
                         if let Ok(total) = encode_packet(&hdr, &payload[..payload_len], &mut pkt) {
-                            let _ = udp.send(&pkt[..total]);
+                            let dest = tx_audio_addr.lock().ok().map(|g| *g);
+                            if let Some(addr) = dest {
+                                let _ = udp.send_to(&pkt[..total], addr);
+                            } else {
+                                let _ = udp.send(&pkt[..total]);
+                            }
                             seq_num = seq_num.wrapping_add(1) & kantair_protocol::MAX_SEQ_NUM;
                             if let Ok(mut st) = shared_tx.lock() {
                                 st.level = peak;
@@ -1126,6 +1246,7 @@ impl MicEngine {
             level: st.level,
             rtt_ms: st.rtt_ms,
             packets_sent: st.packets_sent,
+            auto_reconnect: st.auto_reconnect,
             sample_rate_hz: SAMPLE_RATE_HZ,
             frame_samples_5ms: FRAME_SAMPLES_5MS,
             default_audio_port: DEFAULT_AUDIO_PORT,
@@ -1138,6 +1259,77 @@ impl Drop for MicEngine {
     fn drop(&mut self) {
         self.disconnect();
     }
+}
+
+fn attempt_reconnect(
+    ctrl_addr: SocketAddr,
+    client_name: &str,
+    pin: Option<&str>,
+    codec: CodecKind,
+    running: &Arc<AtomicBool>,
+    shared: &Arc<Mutex<MicSharedState>>,
+) -> Option<(TcpStream, BufReader<TcpStream>, u8, u16)> {
+    if let Ok(mut st) = shared.lock() {
+        st.connected = false;
+        st.status = "Reconnecting…".to_string();
+    }
+
+    while running.load(Ordering::Relaxed) {
+        for _ in 0..20 {
+            if !running.load(Ordering::Relaxed) {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let mut tcp = match TcpStream::connect_timeout(&ctrl_addr, Duration::from_secs(3)) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
+        let _ = tcp.set_nodelay(true);
+
+        if write_control_msg(
+            &mut tcp,
+            &ControlMessage::Hello {
+                client_name: client_name.to_string(),
+                pin: pin.filter(|p| !p.trim().is_empty()).map(|p| p.to_string()),
+                preferred_codec: codec,
+            },
+        )
+        .is_err()
+        {
+            continue;
+        }
+
+        let mut reader = match tcp.try_clone() {
+            Ok(s) => BufReader::new(s),
+            Err(_) => continue,
+        };
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        if let Ok(ControlMessage::Welcome {
+            client_id,
+            audio_port,
+            active_codec,
+            ..
+        }) = serde_json::from_str::<ControlMessage>(line.trim())
+        {
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));
+            if let Ok(mut st) = shared.lock() {
+                st.connected = true;
+                st.status = "Connected".to_string();
+                st.error = None;
+                st.client_id = Some(client_id);
+                st.active_codec = active_codec;
+                st.dirty_update = true;
+            }
+            return Some((tcp, reader, client_id, audio_port));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1174,17 +1366,21 @@ mod tests {
             pin: None,
             codec: CodecKind::Pcm16,
             test_tone: true,
+            auto_reconnect: false,
         })
         .unwrap();
 
-        thread::sleep(Duration::from_millis(220));
+        host.set_jitter_preset(JitterPreset::PartyWifi);
+        thread::sleep(Duration::from_millis(260));
 
         let host_after = host.snapshot();
         let mic_after = mic.snapshot();
 
+        assert_eq!(host_after.jitter_preset, JitterPreset::PartyWifi);
         assert_eq!(host_after.clients.len(), 1);
         assert_eq!(host_after.clients[0].name, "Loopback Mic");
         assert!(host_after.clients[0].packets_received > 10);
+        assert!(host_after.clients[0].rtt_ms.is_finite() && host_after.clients[0].rtt_ms >= 0.0);
         assert!(host_after.master_peak > 0.01, "expected audio through DSP bus");
         assert!(mic_after.packets_sent > 10);
 
@@ -1205,6 +1401,7 @@ mod tests {
             pin: Some("0000".to_string()),
             codec: CodecKind::Opus,
             test_tone: true,
+            auto_reconnect: false,
         });
         assert!(bad_pin.is_err());
 
@@ -1215,6 +1412,7 @@ mod tests {
             pin: Some("4829".to_string()),
             codec: CodecKind::Opus,
             test_tone: true,
+            auto_reconnect: false,
         })
         .unwrap();
 
