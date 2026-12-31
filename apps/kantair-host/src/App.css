@@ -1,8 +1,8 @@
 .host-shell {
   min-height: 100%;
   display: grid;
-  grid-template-rows: auto 1fr auto;
-  gap: 18px;
+  grid-template-rows: auto auto 1fr auto;
+  gap: 14px;
   padding: 20px 24px 24px;
 }
 
@@ -10,7 +10,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   flex-wrap: wrap;
   padding: 12px 18px;
 }
@@ -38,6 +38,7 @@
 .brand-sub {
   font-size: 11.5px;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .toolbar-controls {
@@ -87,17 +88,13 @@ input:focus-visible {
   color: var(--text-primary);
   font-family: var(--font-ui);
   font-size: 12.5px;
-  max-width: 280px;
+  max-width: 260px;
 }
 
-.bt-warning {
-  padding: 5px 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--vu-caution);
-  font-size: 11.5px;
-  font-weight: 500;
+.alert-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .stage {
@@ -132,7 +129,7 @@ input:focus-visible {
 
 .mixer-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
   gap: 16px;
   align-content: start;
 }
@@ -149,6 +146,7 @@ input:focus-visible {
   flex-direction: column;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
 }
 
 .channel-head {
@@ -161,12 +159,18 @@ input:focus-visible {
 .channel-name {
   font-size: 14.5px;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .channel-sub {
   font-size: 11px;
   color: var(--text-muted);
-  margin-top: 2px;
+  margin-top: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .latency-chip {
@@ -175,13 +179,58 @@ input:focus-visible {
   border-radius: 999px;
   background: var(--surface-control);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.latency-chip--good {
+  color: var(--vu-nominal);
+  background: rgba(34, 197, 94, 0.12);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+
+.latency-chip--warn {
+  color: var(--vu-caution);
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.latency-chip--bad {
+  color: var(--vu-clip);
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.38);
+}
+
+.add-singer-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 196px;
+  border-radius: var(--radius-panel);
+  border: 1.5px dashed var(--border-glass-highlight);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease, color 150ms ease;
+}
+
+.add-singer-card:hover {
+  border-color: var(--accent-primary);
+  background: rgba(110, 114, 255, 0.08);
+  color: var(--text-primary);
 }
 
 .gate-badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-secondary);
 }
 
@@ -303,7 +352,7 @@ input:focus-visible {
   position: fixed;
   top: 84px;
   right: 24px;
-  width: 340px;
+  width: 350px;
   padding: 20px;
   display: flex;
   flex-direction: column;

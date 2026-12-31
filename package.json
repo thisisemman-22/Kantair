@@ -1,7 +1,7 @@
 {
   "name": "kantair",
   "private": true,
-  "version": "0.2.0-beta.1",
+  "version": "0.2.0-beta.2",
   "description": "Open-source, ultra-low-latency wireless karaoke microphone and mixer built with Tauri v2 and Rust.",
   "license": "MIT",
   "repository": {

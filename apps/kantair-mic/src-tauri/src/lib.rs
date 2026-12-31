@@ -97,12 +97,21 @@ fn set_mic_gain_trim(state: State<'_, MicState>, gain_db: f32) {
     state.engine.set_gain_trim_db(gain_db);
 }
 
+#[tauri::command]
+fn clear_mic_notice(state: State<'_, MicState>) {
+    state.engine.clear_notice();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(MicEngine::new());
     let browser = MdnsBrowser::start().ok().map(Arc::new);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(mobile)]
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+
+    builder
         .manage(MicState { engine, browser })
         .invoke_handler(tauri::generate_handler![
             get_mic_snapshot,
@@ -112,7 +121,8 @@ pub fn run() {
             disconnect_host,
             set_mic_muted,
             set_mic_ptt_mode,
-            set_mic_gain_trim
+            set_mic_gain_trim,
+            clear_mic_notice
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kantair Mic");

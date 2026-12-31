@@ -22,8 +22,8 @@ android {
         applicationId = "dev.kantair.mic"
         minSdk = 26
         targetSdk = 36
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "2").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.2.0-beta.1")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "3").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.2.0-beta.2")
     }
     buildTypes {
         getByName("debug") {

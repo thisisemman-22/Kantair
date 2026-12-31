@@ -1,6 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { SpatialOrb, VuMeter } from '@kantair/ui';
+import {
+  AlertBanner,
+  FeedbackTone,
+  Icon,
+  SpatialOrb,
+  ToastItem,
+  ToastStack,
+  VuMeter,
+} from '@kantair/ui';
 
 interface AudioDeviceInfo {
   id: string;
@@ -27,6 +35,12 @@ interface ClientSnapshot {
   packetsLost: number;
 }
 
+interface HostEvent {
+  id: number;
+  kind: string;
+  message: string;
+}
+
 interface HostSnapshot {
   running: boolean;
   hostIp: string;
@@ -49,6 +63,7 @@ interface HostSnapshot {
   masterPeak: number;
   limiterGr: number;
   clients: ClientSnapshot[];
+  recentEvents: HostEvent[];
 }
 
 type HostMode = 'standalone' | 'all-in-one';
@@ -75,7 +90,28 @@ const FALLBACK_SNAPSHOT: HostSnapshot = {
   masterPeak: 0,
   limiterGr: 1,
   clients: [],
+  recentEvents: [],
 };
+
+const HOST_SETTINGS_KEY = 'kantair.host.settings.v1';
+
+interface SavedHostSettings {
+  theme?: 'dark' | 'light';
+  selectedDeviceId?: string;
+  codec?: 'pcm' | 'opus';
+  jitterPreset?: 'ultraLow' | 'balanced' | 'partyWifi';
+  reverbWet?: number;
+  masterGain?: number;
+}
+
+function loadHostSettings(): SavedHostSettings {
+  try {
+    const raw = window.localStorage.getItem(HOST_SETTINGS_KEY);
+    return raw ? (JSON.parse(raw) as SavedHostSettings) : {};
+  } catch {
+    return {};
+  }
+}
 
 function parseYouTubeEmbedUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -100,24 +136,16 @@ function parseYouTubeEmbedUrl(raw: string): string | null {
   return null;
 }
 
-const HOST_SETTINGS_KEY = 'kantair.host.settings.v1';
-
-interface SavedHostSettings {
-  theme?: 'dark' | 'light';
-  selectedDeviceId?: string;
-  codec?: 'pcm' | 'opus';
-  jitterPreset?: 'ultraLow' | 'balanced' | 'partyWifi';
-  reverbWet?: number;
-  masterGain?: number;
+function lossPercent(client: ClientSnapshot): number {
+  const total = client.packetsReceived + client.packetsLost;
+  return total > 0 ? (client.packetsLost / total) * 100 : 0;
 }
 
-function loadHostSettings(): SavedHostSettings {
-  try {
-    const raw = window.localStorage.getItem(HOST_SETTINGS_KEY);
-    return raw ? (JSON.parse(raw) as SavedHostSettings) : {};
-  } catch {
-    return {};
-  }
+function rttToneClass(rttMs: number): string {
+  if (rttMs <= 0) return '';
+  if (rttMs < 15) return 'latency-chip--good';
+  if (rttMs <= 40) return 'latency-chip--warn';
+  return 'latency-chip--bad';
 }
 
 export const App: React.FC = () => {
@@ -133,8 +161,24 @@ export const App: React.FC = () => {
   const [embedUrl, setEmbedUrl] = useState<string | null>(null);
   const [localMediaUrl, setLocalMediaUrl] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [uiError, setUiError] = useState<string | null>(null);
+  const [dismissedLossBanner, setDismissedLossBanner] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const appliedPrefsRef = useRef(false);
+  const lastEventIdRef = useRef(0);
+
+  const pushToast = useCallback((tone: FeedbackTone, message: string, idOverride?: string) => {
+    const id = idOverride ?? `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -174,7 +218,9 @@ export const App: React.FC = () => {
         if (chosen) {
           setSelectedDeviceId(chosen.id);
           if (saved) {
-            invoke('set_output_device', { deviceId: saved.id }).catch(() => {});
+            invoke('set_output_device', { deviceId: saved.id }).catch((err) => {
+              setUiError(`Could not restore output device: ${String(err)}`);
+            });
           }
         }
       })
@@ -204,7 +250,24 @@ export const App: React.FC = () => {
     const poll = () => {
       invoke<HostSnapshot>('get_host_snapshot')
         .then((snap) => {
-          if (active) setSnapshot(snap);
+          if (!active) return;
+          setSnapshot(snap);
+          if (snap.recentEvents?.length) {
+            for (const ev of snap.recentEvents) {
+              if (ev.id > lastEventIdRef.current) {
+                lastEventIdRef.current = ev.id;
+                const tone: FeedbackTone =
+                  ev.kind === 'error'
+                    ? 'error'
+                    : ev.kind === 'warning'
+                      ? 'warning'
+                      : ev.kind === 'success'
+                        ? 'success'
+                        : 'info';
+                pushToast(tone, ev.message, `host-ev-${ev.id}`);
+              }
+            }
+          }
         })
         .catch(() => {});
     };
@@ -214,7 +277,7 @@ export const App: React.FC = () => {
       active = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [pushToast]);
 
   useEffect(() => {
     return () => {
@@ -223,6 +286,9 @@ export const App: React.FC = () => {
   }, [localMediaUrl]);
 
   const activeDevice = devices.find((d) => d.id === selectedDeviceId);
+  const highLossClient = snapshot.clients.find(
+    (c) => c.packetsReceived + c.packetsLost >= 120 && lossPercent(c) >= 8,
+  );
   const qrDataUri = useMemo(() => {
     if (!snapshot.qrSvg) return '';
     return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(snapshot.qrSvg)))}`;
@@ -230,20 +296,50 @@ export const App: React.FC = () => {
 
   const handleOutputChange = (deviceId: string) => {
     setSelectedDeviceId(deviceId);
-    invoke('set_output_device', { deviceId: deviceId || null }).catch(() => {});
+    setUiError(null);
+    invoke('set_output_device', { deviceId: deviceId || null }).catch((err) => {
+      const msg = `Failed to switch output device: ${String(err)}`;
+      setUiError(msg);
+      pushToast('error', msg);
+    });
   };
 
   const handleCodecChange = (codec: 'pcm' | 'opus') => {
-    invoke('set_codec', { codec }).catch(() => {});
+    invoke('set_codec', { codec })
+      .then(() => {
+        pushToast('info', `Codec set to ${codec === 'opus' ? 'Opus (PLC enabled)' : 'PCM16 (5 ms raw)'}`);
+      })
+      .catch((err) => {
+        pushToast('error', String(err));
+      });
   };
 
   const handleJitterPresetChange = (preset: 'ultraLow' | 'balanced' | 'partyWifi') => {
     setSnapshot((prev) => ({ ...prev, jitterPreset: preset }));
-    invoke('set_jitter_preset', { preset }).catch(() => {});
+    setDismissedLossBanner(false);
+    invoke('set_jitter_preset', { preset })
+      .then(() => {
+        const label =
+          preset === 'ultraLow'
+            ? 'Ultra-Low (5 ms)'
+            : preset === 'partyWifi'
+              ? 'Party Wi-Fi (20 ms)'
+              : 'Balanced (10 ms)';
+        pushToast('info', `Buffer switched to ${label}`);
+      })
+      .catch((err) => {
+        pushToast('error', String(err));
+      });
   };
 
   const handleTogglePin = () => {
-    invoke('set_room_pin', { enabled: !snapshot.pinEnabled, pin: null }).catch(() => {});
+    invoke<string | null>('set_room_pin', { enabled: !snapshot.pinEnabled, pin: null })
+      .then((newPin) => {
+        pushToast('info', newPin ? `Room PIN enabled (${newPin})` : 'Room PIN disabled');
+      })
+      .catch((err) => {
+        pushToast('error', String(err));
+      });
   };
 
   const handleMasterChange = (masterGain: number, reverbWet: number, muted: boolean) => {
@@ -263,18 +359,28 @@ export const App: React.FC = () => {
       volume,
       muted,
       gateThresholdDb,
-    }).catch(() => {});
+    }).catch((err) => {
+      pushToast('error', `Could not update ${client.name}: ${String(err)}`);
+    });
   };
 
   const handleKick = (clientId: number) => {
-    invoke('kick_client', { clientId }).catch(() => {});
+    invoke('kick_client', { clientId }).catch((err) => {
+      pushToast('error', `Could not remove singer: ${String(err)}`);
+    });
   };
 
   const handleCopyUri = () => {
-    navigator.clipboard?.writeText(snapshot.pairingUri).then(() => {
-      setCopiedUri(true);
-      window.setTimeout(() => setCopiedUri(false), 1600);
-    });
+    navigator.clipboard
+      ?.writeText(snapshot.pairingUri)
+      .then(() => {
+        setCopiedUri(true);
+        pushToast('success', 'Pairing URI copied to clipboard');
+        window.setTimeout(() => setCopiedUri(false), 1600);
+      })
+      .catch(() => {
+        pushToast('error', 'Clipboard unavailable — copy the URI manually');
+      });
   };
 
   const handleLoadYouTube = () => {
@@ -346,15 +452,11 @@ export const App: React.FC = () => {
                 <option key={d.id} value={d.id}>
                   {d.name}
                   {d.isVirtual ? ' [Virtual]' : ''}
-                  {d.isBluetooth ? ' [BT High Latency]' : ''}
+                  {d.isBluetooth ? ' [BT]' : ''}
                 </option>
               ))
             )}
           </select>
-
-          {activeDevice?.isBluetooth && (
-            <span className="bt-warning">Bluetooth adds ~100–250 ms lag</span>
-          )}
 
           <div className="segmented" role="group" aria-label="Audio codec">
             <button
@@ -391,18 +493,76 @@ export const App: React.FC = () => {
             className="glass-button glass-button--accent"
             onClick={() => setShowJoin((v) => !v)}
           >
+            <Icon name="qr" size={15} />
             QR / Join
           </button>
 
           <button
             type="button"
             className="glass-button"
+            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
           >
+            <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
             {theme === 'dark' ? 'Light' : 'Dark'}
           </button>
         </div>
       </header>
+
+      <div className="alert-stack">
+        {(snapshot.audioError || uiError) && (
+          <AlertBanner
+            tone="error"
+            title="Audio Output Issue"
+            message={uiError ?? snapshot.audioError ?? ''}
+            actions={[
+              {
+                label: 'Retry Default Output',
+                primary: true,
+                onClick: () => handleOutputChange(''),
+              },
+            ]}
+            onDismiss={uiError ? () => setUiError(null) : undefined}
+          />
+        )}
+
+        {activeDevice?.isBluetooth && (
+          <AlertBanner
+            tone="warning"
+            title="Bluetooth Output Selected"
+            message="Bluetooth audio typically adds 100–250 ms delay during live singing. Switch to wired speakers or HDMI for best timing."
+          />
+        )}
+
+        {highLossClient && !dismissedLossBanner && (
+          <AlertBanner
+            tone="warning"
+            icon="wifi-off"
+            title={`High packet loss on ${highLossClient.name} (${lossPercent(highLossClient).toFixed(1)}%)`}
+            message="Your Wi-Fi link is dropping frames. Switch to Party Wi-Fi buffering or Opus codec (with Packet Loss Concealment) for smoother vocals."
+            actions={[
+              ...(snapshot.jitterPreset !== 'partyWifi'
+                ? [
+                    {
+                      label: 'Use Party Wi-Fi (20 ms)',
+                      primary: true,
+                      onClick: () => handleJitterPresetChange('partyWifi'),
+                    },
+                  ]
+                : []),
+              ...(snapshot.activeCodec !== 'opus'
+                ? [
+                    {
+                      label: 'Switch to Opus',
+                      onClick: () => handleCodecChange('opus'),
+                    },
+                  ]
+                : []),
+            ]}
+            onDismiss={() => setDismissedLossBanner(true)}
+          />
+        )}
+      </div>
 
       <main className="stage">
         {mode === 'standalone' ? (
@@ -422,101 +582,106 @@ export const App: React.FC = () => {
                 Open <strong>Kantair Mic</strong> on the same 5 GHz Wi-Fi. Discovery advertises{' '}
                 <span className="mono">{snapshot.mdnsServiceType}</span>, or click{' '}
                 <strong>QR / Join</strong> to scan directly.
-                {snapshot.audioError && (
-                  <>
-                    <br />
-                    <span style={{ color: 'var(--vu-caution)' }}>{snapshot.audioError}</span>
-                  </>
-                )}
               </p>
             </section>
           ) : (
             <section className="mixer-grid">
-              {snapshot.clients.map((client) => (
-                <article key={client.clientId} className="glass-panel channel-strip">
-                  <VuMeter
-                    level={client.peak}
-                    height={160}
-                    muted={client.muted || client.remoteMuted}
-                  />
-                  <div className="channel-meta">
-                    <div>
-                      <div className="channel-head">
-                        <span className="channel-name">{client.name}</span>
-                        <span className="latency-chip mono">
-                          {client.rttMs > 0 ? `${client.rttMs.toFixed(0)} ms` : `${client.packetsReceived} pkts`}
-                        </span>
+              {snapshot.clients.map((client) => {
+                const loss = lossPercent(client);
+                return (
+                  <article key={client.clientId} className="glass-panel channel-strip">
+                    <VuMeter
+                      level={client.peak}
+                      height={166}
+                      muted={client.muted || client.remoteMuted}
+                    />
+                    <div className="channel-meta">
+                      <div>
+                        <div className="channel-head">
+                          <span className="channel-name">{client.name}</span>
+                          <span className={`latency-chip mono ${rttToneClass(client.rttMs)}`}>
+                            {client.rttMs > 0
+                              ? `${client.rttMs.toFixed(0)} ms`
+                              : `${client.packetsReceived} pkts`}
+                          </span>
+                        </div>
+                        <div className="channel-sub mono">
+                          {client.remoteIp} · Lost {client.packetsLost} ({loss.toFixed(1)}%)
+                        </div>
                       </div>
-                      <div className="channel-sub mono">
-                        {client.remoteIp} · Lost {client.packetsLost} (
-                        {client.packetsReceived + client.packetsLost > 0
-                          ? (
-                              (client.packetsLost /
-                                (client.packetsReceived + client.packetsLost)) *
-                              100
-                            ).toFixed(1)
-                          : '0.0'}
-                        %)
-                      </div>
-                    </div>
 
-                    <div className="slider-group">
-                      <div className="slider-label">
-                        <span>Volume</span>
-                        <span className="mono">{Math.round(client.volume * 100)}%</span>
+                      <div className="slider-group">
+                        <div className="slider-label">
+                          <span>Volume</span>
+                          <span className="mono">{Math.round(client.volume * 100)}%</span>
+                        </div>
+                        <input
+                          className="spatial-range"
+                          type="range"
+                          min={0}
+                          max={200}
+                          value={Math.round(client.volume * 100)}
+                          onChange={(e) =>
+                            handleChannelChange(client, { volume: Number(e.target.value) / 100 })
+                          }
+                        />
                       </div>
-                      <input
-                        className="spatial-range"
-                        type="range"
-                        min={0}
-                        max={200}
-                        value={Math.round(client.volume * 100)}
-                        onChange={(e) =>
-                          handleChannelChange(client, { volume: Number(e.target.value) / 100 })
-                        }
-                      />
-                    </div>
 
-                    <div className="slider-group">
-                      <div className="slider-label">
-                        <span className="gate-badge">
-                          <span className={`gate-dot ${client.gateOpen ? 'gate-dot--open' : ''}`} />
-                          Noise Gate
-                        </span>
-                        <span className="mono">{Math.round(client.gateThresholdDb)} dB</span>
+                      <div className="slider-group">
+                        <div className="slider-label">
+                          <span className="gate-badge">
+                            <span className={`gate-dot ${client.gateOpen ? 'gate-dot--open' : ''}`} />
+                            Noise Gate
+                          </span>
+                          <span className="mono">{Math.round(client.gateThresholdDb)} dB</span>
+                        </div>
+                        <input
+                          className="spatial-range"
+                          type="range"
+                          min={-70}
+                          max={-10}
+                          value={Math.round(client.gateThresholdDb)}
+                          onChange={(e) =>
+                            handleChannelChange(client, {
+                              gateThresholdDb: Number(e.target.value),
+                            })
+                          }
+                        />
                       </div>
-                      <input
-                        className="spatial-range"
-                        type="range"
-                        min={-70}
-                        max={-10}
-                        value={Math.round(client.gateThresholdDb)}
-                        onChange={(e) =>
-                          handleChannelChange(client, { gateThresholdDb: Number(e.target.value) })
-                        }
-                      />
-                    </div>
 
-                    <div className="channel-actions">
-                      <button
-                        type="button"
-                        className={`glass-button ${client.muted ? 'glass-button--accent' : ''}`}
-                        style={{ flex: 1 }}
-                        onClick={() => handleChannelChange(client, { muted: !client.muted })}
-                      >
-                        {client.remoteMuted ? 'Phone Muted' : client.muted ? 'Unmute' : 'Mute'}
-                      </button>
-                      <button
-                        type="button"
-                        className="glass-button"
-                        onClick={() => handleKick(client.clientId)}
-                      >
-                        Kick
-                      </button>
+                      <div className="channel-actions">
+                        <button
+                          type="button"
+                          className={`glass-button ${client.muted ? 'glass-button--accent' : ''}`}
+                          style={{ flex: 1 }}
+                          onClick={() => handleChannelChange(client, { muted: !client.muted })}
+                        >
+                          <Icon name={client.muted || client.remoteMuted ? 'mic-off' : 'mic'} size={14} />
+                          {client.remoteMuted ? 'Phone Muted' : client.muted ? 'Unmute' : 'Mute'}
+                        </button>
+                        <button
+                          type="button"
+                          className="glass-button"
+                          aria-label={`Remove ${client.name}`}
+                          onClick={() => handleKick(client.clientId)}
+                        >
+                          <Icon name="user-x" size={14} />
+                          Kick
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                </article>
-              ))}
+                  </article>
+                );
+              })}
+
+              <button
+                type="button"
+                className="add-singer-card"
+                onClick={() => setShowJoin(true)}
+              >
+                <Icon name="plus" size={24} />
+                <span>Add Singer (QR / PIN)</span>
+              </button>
             </section>
           )
         ) : (
@@ -532,7 +697,11 @@ export const App: React.FC = () => {
                     if (e.key === 'Enter') handleLoadYouTube();
                   }}
                 />
-                <button type="button" className="glass-button glass-button--accent" onClick={handleLoadYouTube}>
+                <button
+                  type="button"
+                  className="glass-button glass-button--accent"
+                  onClick={handleLoadYouTube}
+                >
                   Load YouTube
                 </button>
                 <button
@@ -564,7 +733,11 @@ export const App: React.FC = () => {
                 )}
               </div>
               {mediaError && (
-                <span style={{ fontSize: 12, color: 'var(--vu-clip)' }}>{mediaError}</span>
+                <AlertBanner
+                  tone="error"
+                  message={mediaError}
+                  onDismiss={() => setMediaError(null)}
+                />
               )}
               <div className="media-frame">
                 {embedUrl ? (
@@ -580,9 +753,16 @@ export const App: React.FC = () => {
                   <>
                     <SpatialOrb variant="host" active level={snapshot.masterPeak} size={96} label="Stage" />
                     <strong style={{ fontSize: 15 }}>All-in-One Karaoke Stage</strong>
-                    <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 360 }}>
-                      Paste a YouTube karaoke link or pick a local video/audio file to play backing tracks
-                      alongside live Kantair vocals in one window.
+                    <p
+                      style={{
+                        margin: 0,
+                        fontSize: 12.5,
+                        color: 'var(--text-secondary)',
+                        maxWidth: 360,
+                      }}
+                    >
+                      Paste a YouTube karaoke link or pick a local video/audio file to play backing
+                      tracks alongside live Kantair vocals in one window.
                     </p>
                   </>
                 )}
@@ -602,7 +782,11 @@ export const App: React.FC = () => {
                 </p>
               ) : (
                 snapshot.clients.map((c) => (
-                  <div key={c.clientId} className="glass-panel" style={{ padding: 12, display: 'grid', gap: 8 }}>
+                  <div
+                    key={c.clientId}
+                    className="glass-panel"
+                    style={{ padding: 12, display: 'grid', gap: 8 }}
+                  >
                     <div className="channel-head">
                       <span style={{ fontSize: 13, fontWeight: 600 }}>{c.name}</span>
                       <button
@@ -614,7 +798,12 @@ export const App: React.FC = () => {
                         {c.muted ? 'Unmute' : 'Mute'}
                       </button>
                     </div>
-                    <VuMeter level={c.peak} orientation="horizontal" width={7} muted={c.muted || c.remoteMuted} />
+                    <VuMeter
+                      level={c.peak}
+                      orientation="horizontal"
+                      width={7}
+                      muted={c.muted || c.remoteMuted}
+                    />
                     <input
                       className="spatial-range"
                       type="range"
@@ -646,7 +835,11 @@ export const App: React.FC = () => {
             max={100}
             value={Math.round(snapshot.reverbWet * 100)}
             onChange={(e) =>
-              handleMasterChange(snapshot.masterGain, Number(e.target.value) / 100, snapshot.masterMuted)
+              handleMasterChange(
+                snapshot.masterGain,
+                Number(e.target.value) / 100,
+                snapshot.masterMuted,
+              )
             }
           />
         </div>
@@ -663,7 +856,11 @@ export const App: React.FC = () => {
             max={200}
             value={Math.round(snapshot.masterGain * 100)}
             onChange={(e) =>
-              handleMasterChange(Number(e.target.value) / 100, snapshot.reverbWet, snapshot.masterMuted)
+              handleMasterChange(
+                Number(e.target.value) / 100,
+                snapshot.reverbWet,
+                snapshot.masterMuted,
+              )
             }
           />
         </div>
@@ -697,6 +894,7 @@ export const App: React.FC = () => {
             <div className="channel-head">
               <strong style={{ fontSize: 15 }}>Pair a Phone</strong>
               <button type="button" className="glass-button" onClick={() => setShowJoin(false)}>
+                <Icon name="x" size={14} />
                 Close
               </button>
             </div>
@@ -707,10 +905,20 @@ export const App: React.FC = () => {
             )}
             <div className="join-uri mono">{snapshot.pairingUri}</div>
             <button type="button" className="glass-button" onClick={handleCopyUri}>
+              <Icon name={copiedUri ? 'check' : 'copy'} size={14} />
               {copiedUri ? 'Copied!' : 'Copy Pairing URI'}
             </button>
             <div className="channel-head">
-              <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 12.5,
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <Icon name="shield" size={14} />
                 Room PIN {snapshot.pin ? <strong className="mono">({snapshot.pin})</strong> : '(Off)'}
               </span>
               <button
@@ -728,6 +936,8 @@ export const App: React.FC = () => {
           </aside>
         </>
       )}
+
+      <ToastStack items={toasts} onDismiss={dismissToast} position="host" />
     </div>
   );
 };
