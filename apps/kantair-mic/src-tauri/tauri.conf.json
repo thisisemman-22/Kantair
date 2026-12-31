@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "dev.kantair.mic",
   "build": {
-    "beforeDevCommand": "npm run dev --workspace=@kantair/mic",
+    "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1421",
-    "beforeBuildCommand": "npm run build --workspace=@kantair/mic",
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {

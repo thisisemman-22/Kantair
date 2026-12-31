@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "dev.kantair.host",
   "build": {
-    "beforeDevCommand": "npm run dev --workspace=@kantair/host",
+    "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build --workspace=@kantair/host",
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {

@@ -16,8 +16,8 @@
     "build:web": "npm run build --workspace=@kantair/host && npm run build --workspace=@kantair/mic",
     "dev:host": "npm run dev --workspace=@kantair/host",
     "dev:mic": "npm run dev --workspace=@kantair/mic",
-    "tauri:host": "tauri dev --manifest-path apps/kantair-host/src-tauri/Cargo.toml",
-    "tauri:mic": "tauri dev --manifest-path apps/kantair-mic/src-tauri/Cargo.toml",
+    "tauri:host": "npm run tauri --workspace=@kantair/host -- dev",
+    "tauri:mic": "npm run tauri --workspace=@kantair/mic -- dev",
     "test:rust": "cargo test --workspace",
     "check": "npm run build:web && cargo check --workspace && cargo test --workspace"
   },
