@@ -1,66 +1,228 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { SpatialOrb, VuMeter } from '@kantair/ui';
 
-interface HostInfo {
-  version: string;
+interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  isVirtual: boolean;
+  isBluetooth: boolean;
+}
+
+interface ClientSnapshot {
+  clientId: number;
+  name: string;
+  remoteIp: string;
+  volume: number;
+  muted: boolean;
+  remoteMuted: boolean;
+  pttMode: boolean;
+  gateThresholdDb: number;
+  gateOpen: boolean;
+  peak: number;
+  rms: number;
+  rttMs: number;
+  packetsReceived: number;
+  packetsLost: number;
+}
+
+interface HostSnapshot {
+  running: boolean;
+  hostIp: string;
+  controlPort: number;
+  audioPort: number;
+  mdnsServiceType: string;
   sampleRateHz: number;
   frameSamples5ms: number;
-  defaultControlPort: number;
-  defaultAudioPort: number;
-  mdnsServiceType: string;
-  pairingUri: string;
+  activeCodec: 'pcm16' | 'opus';
+  outputDeviceName: string;
+  audioError: string | null;
   pinEnabled: boolean;
+  pin: string | null;
+  pairingUri: string;
+  qrSvg: string;
+  masterGain: number;
+  reverbWet: number;
+  masterMuted: boolean;
+  masterPeak: number;
+  limiterGr: number;
+  clients: ClientSnapshot[];
 }
 
 type HostMode = 'standalone' | 'all-in-one';
-type CodecMode = 'pcm' | 'opus';
 
-const FALLBACK_INFO: HostInfo = {
-  version: '0.1.0',
+const FALLBACK_SNAPSHOT: HostSnapshot = {
+  running: false,
+  hostIp: '127.0.0.1',
+  controlPort: 47810,
+  audioPort: 47811,
+  mdnsServiceType: '_kantair._udp.local.',
   sampleRateHz: 48000,
   frameSamples5ms: 240,
-  defaultControlPort: 47810,
-  defaultAudioPort: 47811,
-  mdnsServiceType: '_kantair._udp.local.',
-  pairingUri: 'kantair://join?ip=127.0.0.1&port=47810',
+  activeCodec: 'pcm16',
+  outputDeviceName: 'Preview (no Tauri runtime)',
+  audioError: null,
   pinEnabled: false,
+  pin: null,
+  pairingUri: 'kantair://join?ip=127.0.0.1&port=47810',
+  qrSvg: '',
+  masterGain: 1,
+  reverbWet: 0.22,
+  masterMuted: false,
+  masterPeak: 0,
+  limiterGr: 1,
+  clients: [],
 };
+
+function parseYouTubeEmbedUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    if (u.hostname.includes('youtu.be')) {
+      const id = u.pathname.replace('/', '').trim();
+      return id ? `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0` : null;
+    }
+    if (u.hostname.includes('youtube.com')) {
+      const v = u.searchParams.get('v');
+      if (v) return `https://www.youtube-nocookie.com/embed/${v}?autoplay=1&rel=0`;
+      const parts = u.pathname.split('/').filter(Boolean);
+      if ((parts[0] === 'shorts' || parts[0] === 'embed') && parts[1]) {
+        return `https://www.youtube-nocookie.com/embed/${parts[1]}?autoplay=1&rel=0`;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [mode, setMode] = useState<HostMode>('standalone');
-  const [codec, setCodec] = useState<CodecMode>('pcm');
-  const [outputDevice, setOutputDevice] = useState('default-speakers');
+  const [snapshot, setSnapshot] = useState<HostSnapshot>(FALLBACK_SNAPSHOT);
+  const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [showJoin, setShowJoin] = useState(false);
-  const [reverbWet, setReverbWet] = useState(22);
-  const [masterVol, setMasterVol] = useState(85);
-  const [masterMuted, setMasterMuted] = useState(false);
-  const [hostInfo, setHostInfo] = useState<HostInfo>(FALLBACK_INFO);
-  const [previewLevel, setPreviewLevel] = useState(0.28);
+  const [copiedUri, setCopiedUri] = useState(false);
+  const [mediaUrlInput, setMediaUrlInput] = useState('');
+  const [embedUrl, setEmbedUrl] = useState<string | null>(null);
+  const [localMediaUrl, setLocalMediaUrl] = useState<string | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
   useEffect(() => {
-    invoke<HostInfo>('get_host_info')
-      .then(setHostInfo)
-      .catch(() => {
-        // Running inside browser Vite dev preview without Tauri runtime.
-      });
+    invoke<AudioDeviceInfo[]>('list_output_devices')
+      .then((list) => {
+        setDevices(list);
+        const def = list.find((d) => d.isDefault);
+        if (def) setSelectedDeviceId(def.id);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
-    const id = window.setInterval(() => {
-      invoke<number>('preview_dsp_meter')
-        .then(setPreviewLevel)
-        .catch(() => {
-          setPreviewLevel(0.18 + Math.abs(Math.sin(Date.now() / 650)) * 0.24);
-        });
-    }, 180);
-    return () => window.clearInterval(id);
+    let active = true;
+    const poll = () => {
+      invoke<HostSnapshot>('get_host_snapshot')
+        .then((snap) => {
+          if (active) setSnapshot(snap);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 50);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (localMediaUrl) URL.revokeObjectURL(localMediaUrl);
+    };
+  }, [localMediaUrl]);
+
+  const activeDevice = devices.find((d) => d.id === selectedDeviceId);
+  const qrDataUri = useMemo(() => {
+    if (!snapshot.qrSvg) return '';
+    return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(snapshot.qrSvg)))}`;
+  }, [snapshot.qrSvg]);
+
+  const handleOutputChange = (deviceId: string) => {
+    setSelectedDeviceId(deviceId);
+    invoke('set_output_device', { deviceId: deviceId || null }).catch(() => {});
+  };
+
+  const handleCodecChange = (codec: 'pcm' | 'opus') => {
+    invoke('set_codec', { codec }).catch(() => {});
+  };
+
+  const handleTogglePin = () => {
+    invoke('set_room_pin', { enabled: !snapshot.pinEnabled, pin: null }).catch(() => {});
+  };
+
+  const handleMasterChange = (masterGain: number, reverbWet: number, muted: boolean) => {
+    setSnapshot((prev) => ({ ...prev, masterGain, reverbWet, masterMuted: muted }));
+    invoke('set_master_params', { masterGain, reverbWet, muted }).catch(() => {});
+  };
+
+  const handleChannelChange = (
+    client: ClientSnapshot,
+    patch: Partial<Pick<ClientSnapshot, 'volume' | 'muted' | 'gateThresholdDb'>>,
+  ) => {
+    const volume = patch.volume ?? client.volume;
+    const muted = patch.muted ?? client.muted;
+    const gateThresholdDb = patch.gateThresholdDb ?? client.gateThresholdDb;
+    invoke('set_channel_params', {
+      clientId: client.clientId,
+      volume,
+      muted,
+      gateThresholdDb,
+    }).catch(() => {});
+  };
+
+  const handleKick = (clientId: number) => {
+    invoke('kick_client', { clientId }).catch(() => {});
+  };
+
+  const handleCopyUri = () => {
+    navigator.clipboard?.writeText(snapshot.pairingUri).then(() => {
+      setCopiedUri(true);
+      window.setTimeout(() => setCopiedUri(false), 1600);
+    });
+  };
+
+  const handleLoadYouTube = () => {
+    const parsed = parseYouTubeEmbedUrl(mediaUrlInput);
+    if (!parsed) {
+      setMediaError('Enter a valid YouTube link (watch, youtu.be, or shorts).');
+      return;
+    }
+    setMediaError(null);
+    if (localMediaUrl) {
+      URL.revokeObjectURL(localMediaUrl);
+      setLocalMediaUrl(null);
+    }
+    setEmbedUrl(parsed);
+  };
+
+  const handlePickLocalFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (localMediaUrl) URL.revokeObjectURL(localMediaUrl);
+    setEmbedUrl(null);
+    setMediaError(null);
+    setLocalMediaUrl(URL.createObjectURL(file));
+  };
+
+  const limiterActive = snapshot.limiterGr < 0.96;
 
   return (
     <div className="host-shell">
@@ -70,7 +232,7 @@ export const App: React.FC = () => {
           <div>
             <div className="brand-title">Kantair</div>
             <div className="brand-sub mono">
-              {(hostInfo.sampleRateHz / 1000).toFixed(0)} kHz · {hostInfo.frameSamples5ms} samp
+              {snapshot.hostIp}:{snapshot.audioPort} · {(snapshot.sampleRateHz / 1000).toFixed(0)} kHz
             </div>
           </div>
         </div>
@@ -95,26 +257,39 @@ export const App: React.FC = () => {
 
           <select
             className="glass-select"
-            aria-label="Output device"
-            value={outputDevice}
-            onChange={(e) => setOutputDevice(e.target.value)}
+            aria-label="Output audio device"
+            value={selectedDeviceId}
+            onChange={(e) => handleOutputChange(e.target.value)}
           >
-            <option value="default-speakers">Speakers / HDMI (WASAPI Low-Latency)</option>
-            <option value="vb-cable">VB-Cable (Virtual Mic Routing)</option>
+            {devices.length === 0 ? (
+              <option value="">{snapshot.outputDeviceName}</option>
+            ) : (
+              devices.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                  {d.isVirtual ? ' [Virtual]' : ''}
+                  {d.isBluetooth ? ' [BT High Latency]' : ''}
+                </option>
+              ))
+            )}
           </select>
 
-          <div className="segmented" role="group" aria-label="Codec">
+          {activeDevice?.isBluetooth && (
+            <span className="bt-warning">Bluetooth adds ~100–250 ms lag</span>
+          )}
+
+          <div className="segmented" role="group" aria-label="Audio codec">
             <button
               type="button"
-              className={codec === 'pcm' ? 'active' : ''}
-              onClick={() => setCodec('pcm')}
+              className={snapshot.activeCodec === 'pcm16' ? 'active' : ''}
+              onClick={() => handleCodecChange('pcm')}
             >
               PCM
             </button>
             <button
               type="button"
-              className={codec === 'opus' ? 'active' : ''}
-              onClick={() => setCodec('opus')}
+              className={snapshot.activeCodec === 'opus' ? 'active' : ''}
+              onClick={() => handleCodecChange('opus')}
             >
               Opus
             </button>
@@ -140,48 +315,220 @@ export const App: React.FC = () => {
 
       <main className="stage">
         {mode === 'standalone' ? (
-          <section className="glass-panel mixer-empty">
-            <SpatialOrb
-              variant="host"
-              active={!masterMuted}
-              level={masterMuted ? 0 : previewLevel}
-              size={146}
-              label="Listening"
-              sublabel={`:${hostInfo.defaultAudioPort} UDP`}
-            />
-            <h2>Waiting for Kantair Mic</h2>
-            <p>
-              Open <strong>Kantair Mic</strong> on your phone over the same 5 GHz Wi-Fi. Auto-discovery
-              advertises <span className="mono">{hostInfo.mdnsServiceType}</span>, or tap{' '}
-              <strong>QR / Join</strong> to connect directly.
-            </p>
-          </section>
+          snapshot.clients.length === 0 ? (
+            <section className="glass-panel mixer-empty">
+              <SpatialOrb
+                variant="host"
+                active={snapshot.running && !snapshot.masterMuted}
+                level={snapshot.masterPeak}
+                size={146}
+                label={snapshot.running ? 'Listening' : 'Starting'}
+                sublabel={`:${snapshot.audioPort} UDP`}
+                onClick={() => setShowJoin(true)}
+              />
+              <h2>Waiting for Kantair Mic</h2>
+              <p>
+                Open <strong>Kantair Mic</strong> on the same 5 GHz Wi-Fi. Discovery advertises{' '}
+                <span className="mono">{snapshot.mdnsServiceType}</span>, or click{' '}
+                <strong>QR / Join</strong> to scan directly.
+                {snapshot.audioError && (
+                  <>
+                    <br />
+                    <span style={{ color: 'var(--vu-caution)' }}>{snapshot.audioError}</span>
+                  </>
+                )}
+              </p>
+            </section>
+          ) : (
+            <section className="mixer-grid">
+              {snapshot.clients.map((client) => (
+                <article key={client.clientId} className="glass-panel channel-strip">
+                  <VuMeter
+                    level={client.peak}
+                    height={160}
+                    muted={client.muted || client.remoteMuted}
+                  />
+                  <div className="channel-meta">
+                    <div>
+                      <div className="channel-head">
+                        <span className="channel-name">{client.name}</span>
+                        <span className="latency-chip mono">
+                          {client.rttMs > 0 ? `${client.rttMs.toFixed(0)} ms` : `${client.packetsReceived} pkts`}
+                        </span>
+                      </div>
+                      <div className="channel-sub mono">
+                        {client.remoteIp} · Lost {client.packetsLost}
+                      </div>
+                    </div>
+
+                    <div className="slider-group">
+                      <div className="slider-label">
+                        <span>Volume</span>
+                        <span className="mono">{Math.round(client.volume * 100)}%</span>
+                      </div>
+                      <input
+                        className="spatial-range"
+                        type="range"
+                        min={0}
+                        max={200}
+                        value={Math.round(client.volume * 100)}
+                        onChange={(e) =>
+                          handleChannelChange(client, { volume: Number(e.target.value) / 100 })
+                        }
+                      />
+                    </div>
+
+                    <div className="slider-group">
+                      <div className="slider-label">
+                        <span className="gate-badge">
+                          <span className={`gate-dot ${client.gateOpen ? 'gate-dot--open' : ''}`} />
+                          Noise Gate
+                        </span>
+                        <span className="mono">{Math.round(client.gateThresholdDb)} dB</span>
+                      </div>
+                      <input
+                        className="spatial-range"
+                        type="range"
+                        min={-70}
+                        max={-10}
+                        value={Math.round(client.gateThresholdDb)}
+                        onChange={(e) =>
+                          handleChannelChange(client, { gateThresholdDb: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+
+                    <div className="channel-actions">
+                      <button
+                        type="button"
+                        className={`glass-button ${client.muted ? 'glass-button--accent' : ''}`}
+                        style={{ flex: 1 }}
+                        onClick={() => handleChannelChange(client, { muted: !client.muted })}
+                      >
+                        {client.remoteMuted ? 'Phone Muted' : client.muted ? 'Unmute' : 'Mute'}
+                      </button>
+                      <button
+                        type="button"
+                        className="glass-button"
+                        onClick={() => handleKick(client.clientId)}
+                      >
+                        Kick
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </section>
+          )
         ) : (
           <section className="all-in-one-stage">
             <div className="glass-panel karaoke-viewport">
-              <SpatialOrb variant="host" active level={0.22} size={112} label="Stage" sublabel="All-in-One" />
-              <h2 style={{ margin: 0, fontSize: 18 }}>All-in-One Karaoke Stage</h2>
-              <p>
-                Embedded YouTube / local karaoke playback plugs in here during Phase 3—sharing the same
-                lock-free Kantair mixer bus (also avoids Android TV background audio limits).
-              </p>
+              <div className="media-bar">
+                <input
+                  className="media-input"
+                  placeholder="Paste YouTube karaoke URL (watch, youtu.be, or shorts)"
+                  value={mediaUrlInput}
+                  onChange={(e) => setMediaUrlInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleLoadYouTube();
+                  }}
+                />
+                <button type="button" className="glass-button glass-button--accent" onClick={handleLoadYouTube}>
+                  Load YouTube
+                </button>
+                <button
+                  type="button"
+                  className="glass-button"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Local File
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="video/*,audio/*"
+                  style={{ display: 'none' }}
+                  onChange={handlePickLocalFile}
+                />
+                {(embedUrl || localMediaUrl) && (
+                  <button
+                    type="button"
+                    className="glass-button"
+                    onClick={() => {
+                      setEmbedUrl(null);
+                      if (localMediaUrl) URL.revokeObjectURL(localMediaUrl);
+                      setLocalMediaUrl(null);
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              {mediaError && (
+                <span style={{ fontSize: 12, color: 'var(--vu-clip)' }}>{mediaError}</span>
+              )}
+              <div className="media-frame">
+                {embedUrl ? (
+                  <iframe
+                    src={embedUrl}
+                    title="Karaoke Player"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                  />
+                ) : localMediaUrl ? (
+                  <video src={localMediaUrl} controls autoPlay />
+                ) : (
+                  <>
+                    <SpatialOrb variant="host" active level={snapshot.masterPeak} size={96} label="Stage" />
+                    <strong style={{ fontSize: 15 }}>All-in-One Karaoke Stage</strong>
+                    <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 360 }}>
+                      Paste a YouTube karaoke link or pick a local video/audio file to play backing tracks
+                      alongside live Kantair vocals in one window.
+                    </p>
+                  </>
+                )}
+              </div>
             </div>
-            <aside className="glass-panel channel-strip">
-              <VuMeter level={previewLevel} height={140} muted={masterMuted} />
-              <div className="channel-meta">
-                <div>
-                  <div className="channel-head">
-                    <span className="channel-name">Mic Bus</span>
-                    <span className="latency-chip mono">DSP ready</span>
-                  </div>
-                  <p style={{ margin: '6px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
-                    100 Hz HPF · Gate · Limiter
-                  </p>
-                </div>
-                <span className="glass-pill mono" style={{ alignSelf: 'flex-start' }}>
-                  {codec.toUpperCase()} · 5 ms
+
+            <aside className="glass-panel mixer-rail">
+              <div className="channel-head">
+                <strong style={{ fontSize: 14 }}>Live Mic Rail</strong>
+                <span className="latency-chip mono">
+                  {snapshot.clients.length} mic{snapshot.clients.length === 1 ? '' : 's'}
                 </span>
               </div>
+              {snapshot.clients.length === 0 ? (
+                <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                  No phones connected yet. Open <strong>QR / Join</strong> to add singers.
+                </p>
+              ) : (
+                snapshot.clients.map((c) => (
+                  <div key={c.clientId} className="glass-panel" style={{ padding: 12, display: 'grid', gap: 8 }}>
+                    <div className="channel-head">
+                      <span style={{ fontSize: 13, fontWeight: 600 }}>{c.name}</span>
+                      <button
+                        type="button"
+                        className="glass-button"
+                        style={{ padding: '4px 10px', fontSize: 11.5 }}
+                        onClick={() => handleChannelChange(c, { muted: !c.muted })}
+                      >
+                        {c.muted ? 'Unmute' : 'Mute'}
+                      </button>
+                    </div>
+                    <VuMeter level={c.peak} orientation="horizontal" width={7} muted={c.muted || c.remoteMuted} />
+                    <input
+                      className="spatial-range"
+                      type="range"
+                      min={0}
+                      max={200}
+                      value={Math.round(c.volume * 100)}
+                      onChange={(e) =>
+                        handleChannelChange(c, { volume: Number(e.target.value) / 100 })
+                      }
+                    />
+                  </div>
+                ))
+              )}
             </aside>
           </section>
         )}
@@ -191,66 +538,92 @@ export const App: React.FC = () => {
         <div className="slider-group">
           <div className="slider-label">
             <span>Karaoke Reverb / Echo</span>
-            <span className="mono">{reverbWet}%</span>
+            <span className="mono">{Math.round(snapshot.reverbWet * 100)}%</span>
           </div>
           <input
             className="spatial-range"
             type="range"
             min={0}
             max={100}
-            value={reverbWet}
-            onChange={(e) => setReverbWet(Number(e.target.value))}
+            value={Math.round(snapshot.reverbWet * 100)}
+            onChange={(e) =>
+              handleMasterChange(snapshot.masterGain, Number(e.target.value) / 100, snapshot.masterMuted)
+            }
           />
         </div>
 
         <div className="slider-group">
           <div className="slider-label">
             <span>Master Vocal Gain</span>
-            <span className="mono">{masterVol}%</span>
+            <span className="mono">{Math.round(snapshot.masterGain * 100)}%</span>
           </div>
           <input
             className="spatial-range"
             type="range"
             min={0}
-            max={100}
-            value={masterVol}
-            onChange={(e) => setMasterVol(Number(e.target.value))}
+            max={200}
+            value={Math.round(snapshot.masterGain * 100)}
+            onChange={(e) =>
+              handleMasterChange(Number(e.target.value) / 100, snapshot.reverbWet, snapshot.masterMuted)
+            }
           />
         </div>
 
-        <span className="glass-pill mono" title="Soft-knee limiter active on master bus">
-          Limiter: Ready
+        <span
+          className="glass-pill mono"
+          style={
+            limiterActive
+              ? { borderColor: 'rgba(245, 158, 11, 0.5)', color: 'var(--vu-caution)' }
+              : undefined
+          }
+        >
+          Limiter: {limiterActive ? `${((1 - snapshot.limiterGr) * 100).toFixed(0)}% GR` : 'Ready'}
         </span>
 
         <button
           type="button"
-          className={`glass-button ${masterMuted ? 'glass-button--accent' : ''}`}
-          onClick={() => setMasterMuted((m) => !m)}
+          className={`glass-button ${snapshot.masterMuted ? 'glass-button--accent' : ''}`}
+          onClick={() =>
+            handleMasterChange(snapshot.masterGain, snapshot.reverbWet, !snapshot.masterMuted)
+          }
         >
-          {masterMuted ? 'Unmute All' : 'Mute All'}
+          {snapshot.masterMuted ? 'Unmute All' : 'Mute All'}
         </button>
       </footer>
 
       {showJoin && (
-        <aside className="glass-panel join-popover" role="dialog" aria-label="Pair Kantair Mic">
-          <div className="channel-head">
-            <strong style={{ fontSize: 15 }}>Pair a Phone</strong>
-            <button type="button" className="glass-button" onClick={() => setShowJoin(false)}>
-              Close
+        <>
+          <div className="join-backdrop" onClick={() => setShowJoin(false)} />
+          <aside className="glass-panel join-popover" role="dialog" aria-label="Pair Kantair Mic">
+            <div className="channel-head">
+              <strong style={{ fontSize: 15 }}>Pair a Phone</strong>
+              <button type="button" className="glass-button" onClick={() => setShowJoin(false)}>
+                Close
+              </button>
+            </div>
+            {qrDataUri && (
+              <div className="qr-frame">
+                <img src={qrDataUri} alt="Kantair pairing QR code" />
+              </div>
+            )}
+            <div className="join-uri mono">{snapshot.pairingUri}</div>
+            <button type="button" className="glass-button" onClick={handleCopyUri}>
+              {copiedUri ? 'Copied!' : 'Copy Pairing URI'}
             </button>
-          </div>
-          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-            Scan this pairing URI (QR rendering lands with live networking in Phase 2) or enter the
-            Host IP manually in <strong>Kantair Mic</strong>.
-          </p>
-          <div className="join-uri mono">{hostInfo.pairingUri}</div>
-          <div className="channel-head">
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Room PIN</span>
-            <span className="mono" style={{ fontSize: 12 }}>
-              {hostInfo.pinEnabled ? 'Required' : 'Off (Home Wi-Fi)'}
-            </span>
-          </div>
-        </aside>
+            <div className="channel-head">
+              <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                Room PIN {snapshot.pin ? <strong className="mono">({snapshot.pin})</strong> : '(Off)'}
+              </span>
+              <button
+                type="button"
+                className={`glass-button ${snapshot.pinEnabled ? 'glass-button--accent' : ''}`}
+                onClick={handleTogglePin}
+              >
+                {snapshot.pinEnabled ? 'Disable PIN' : 'Enable PIN'}
+              </button>
+            </div>
+          </aside>
+        </>
       )}
     </div>
   );

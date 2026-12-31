@@ -1,9 +1,11 @@
-//! Shared low-latency audio, codec, DSP, and jitter buffer core for Kantair.
+//! Shared low-latency audio, codec, DSP, jitter buffer, networking, and engine core for Kantair.
 
 pub mod audio;
 pub mod codec;
 pub mod dsp;
+pub mod engine;
 pub mod jitter;
+pub mod net;
 
 use kantair_protocol::{DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT, MDNS_SERVICE_TYPE};
 use serde::{Deserialize, Serialize};

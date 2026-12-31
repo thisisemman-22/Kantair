@@ -14,6 +14,7 @@
 //! ```
 
 use core::fmt;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 /// Two-byte protocol magic ("KT").
@@ -39,7 +40,8 @@ pub const DEFAULT_AUDIO_PORT: u16 = 47811;
 pub const PAIRING_URI_SCHEME: &str = "kantair://join";
 
 /// Audio codec discriminator stored in bits 0..=1 of the Codec/Flags byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum CodecKind {
     /// 48 kHz mono signed 16-bit little-endian PCM (default).
@@ -293,6 +295,45 @@ impl PairingUri {
     }
 }
 
+/// Newline-delimited JSON control messages exchanged over the TCP control port.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ControlMessage {
+    Hello {
+        client_name: String,
+        pin: Option<String>,
+        preferred_codec: CodecKind,
+    },
+    Welcome {
+        client_id: u8,
+        audio_port: u16,
+        active_codec: CodecKind,
+        sample_rate_hz: u32,
+        frame_samples: usize,
+    },
+    Rejected {
+        reason: String,
+    },
+    Ping {
+        client_id: u8,
+        sent_us: u64,
+    },
+    Pong {
+        client_id: u8,
+        sent_us: u64,
+        host_us: u64,
+    },
+    ClientUpdate {
+        client_id: u8,
+        input_gain_db: f32,
+        muted: bool,
+        ptt_mode: bool,
+    },
+    Goodbye {
+        client_id: u8,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +431,49 @@ mod tests {
 
         assert!(PairingUri::parse_uri("kantair://join?ip=192.168.1.42&pin=12").is_err());
         assert!(PairingUri::parse_uri("https://example.com").is_err());
+    }
+
+    #[test]
+    fn control_message_json_roundtrip() {
+        let messages = vec![
+            ControlMessage::Hello {
+                client_name: "Emman Pixel".to_string(),
+                pin: Some("1234".to_string()),
+                preferred_codec: CodecKind::Opus,
+            },
+            ControlMessage::Welcome {
+                client_id: 2,
+                audio_port: DEFAULT_AUDIO_PORT,
+                active_codec: CodecKind::Pcm16,
+                sample_rate_hz: 48_000,
+                frame_samples: 240,
+            },
+            ControlMessage::Rejected {
+                reason: "Invalid PIN".to_string(),
+            },
+            ControlMessage::Ping {
+                client_id: 2,
+                sent_us: 100_500,
+            },
+            ControlMessage::Pong {
+                client_id: 2,
+                sent_us: 100_500,
+                host_us: 200_900,
+            },
+            ControlMessage::ClientUpdate {
+                client_id: 2,
+                input_gain_db: 3.5,
+                muted: false,
+                ptt_mode: true,
+            },
+            ControlMessage::Goodbye { client_id: 2 },
+        ];
+
+        for msg in messages {
+            let json = serde_json::to_string(&msg).expect("serialize ControlMessage");
+            let decoded: ControlMessage =
+                serde_json::from_str(&json).expect("deserialize ControlMessage");
+            assert_eq!(decoded, msg);
+        }
     }
 }

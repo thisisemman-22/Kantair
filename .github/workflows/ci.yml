@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows-ci:
+    name: Windows Web + Rust Workspace
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install JS workspace dependencies
+        run: npm ci
+
+      - name: Build Host & Mic React frontends
+        run: npm run build:web
+
+      - name: Check Rust workspace
+        run: cargo check --workspace
+
+      - name: Run Rust unit & loopback integration tests
+        run: cargo test --workspace
+
+  android-cross-check:
+    name: Android ARM64 Core Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Locate pre-installed Android NDK
+        id: ndk
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "Android NDK not found under ANDROID_HOME=$ANDROID_HOME" >&2
+            exit 1
+          fi
+          echo "Using NDK: $NDK"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-aarch64
+
+      - name: Cross-check kantair-protocol and kantair-core
+        run: cargo check --target aarch64-linux-android -p kantair-protocol -p kantair-core
+
+  macos-core-check:
+    name: macOS Core Tests (Future iOS Foundation)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-core
+
+      - name: Test kantair-protocol and kantair-core on macOS
+        run: cargo test -p kantair-protocol -p kantair-core

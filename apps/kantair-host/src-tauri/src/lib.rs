@@ -1,63 +1,127 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
-use kantair_core::{
-    dsp::{ChannelStrip, MasterBus},
-    CoreInfo,
-};
-use kantair_protocol::{PairingUri, DEFAULT_CONTROL_PORT};
-use serde::Serialize;
+use kantair_core::audio::{list_output_devices as core_list_output_devices, AudioDeviceInfo};
+use kantair_core::engine::{HostEngine, HostSnapshot, HostStartConfig};
+use kantair_core::net::detect_lan_ipv4;
+use kantair_protocol::{CodecKind, DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT};
+use tauri::{AppHandle, Manager, State};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HostInfo {
-    version: String,
-    sample_rate_hz: u32,
-    frame_samples_5ms: usize,
-    default_control_port: u16,
-    default_audio_port: u16,
-    mdns_service_type: String,
-    pairing_uri: String,
-    pin_enabled: bool,
+struct HostState {
+    engine: Arc<HostEngine>,
 }
 
-#[tauri::command]
-fn get_host_info() -> HostInfo {
-    let core = CoreInfo::current();
-    let pairing = PairingUri::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        DEFAULT_CONTROL_PORT,
-        None,
-    );
-    HostInfo {
-        version: core.version,
-        sample_rate_hz: core.sample_rate_hz,
-        frame_samples_5ms: core.frame_samples_5ms,
-        default_control_port: core.default_control_port,
-        default_audio_port: core.default_audio_port,
-        mdns_service_type: core.mdns_service_type,
-        pairing_uri: pairing.to_uri(),
-        pin_enabled: false,
+fn parse_codec(codec: &str) -> Result<CodecKind, String> {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "pcm" | "pcm16" => Ok(CodecKind::Pcm16),
+        "opus" => Ok(CodecKind::Opus),
+        other => Err(format!("unsupported codec: {other}")),
     }
 }
 
-/// Runs a lightweight silent/test pulse through the real `kantair-core` DSP chain
-/// to confirm the Rust audio core is linked and live in Phase 0.
 #[tauri::command]
-fn preview_dsp_meter() -> f32 {
-    let mut strip = ChannelStrip::new(kantair_core::audio::SAMPLE_RATE_HZ as f32);
-    let mut bus = MasterBus::new(kantair_core::audio::SAMPLE_RATE_HZ as f32);
-    let mut buf = [0.0f32; kantair_core::audio::FRAME_SAMPLES_5MS];
-    for (i, sample) in buf.iter_mut().enumerate() {
-        *sample = (i as f32 * 0.14).sin() * 0.25;
+fn get_host_snapshot(state: State<'_, HostState>) -> HostSnapshot {
+    state.engine.snapshot()
+}
+
+#[tauri::command]
+fn list_output_devices() -> Vec<AudioDeviceInfo> {
+    core_list_output_devices()
+}
+
+#[tauri::command]
+fn set_output_device(state: State<'_, HostState>, device_id: Option<String>) -> Result<(), String> {
+    let target = device_id.filter(|id| !id.trim().is_empty());
+    state.engine.set_output_device(target)
+}
+
+#[tauri::command]
+fn set_codec(state: State<'_, HostState>, codec: String) -> Result<(), String> {
+    state.engine.set_codec(parse_codec(&codec)?);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_room_pin(
+    state: State<'_, HostState>,
+    enabled: bool,
+    pin: Option<String>,
+) -> Result<Option<String>, String> {
+    if !enabled {
+        return state.engine.set_room_pin(None);
     }
-    let _ = strip.process_frame(&mut buf);
-    bus.process_frame(&mut buf)
+    let chosen = match pin.filter(|p| !p.trim().is_empty()) {
+        Some(p) => p,
+        None => {
+            // Generate a simple pseudo-random 4-digit PIN from system clock nanos.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(4829);
+            format!("{:04}", (nanos % 9000) + 1000)
+        }
+    };
+    state.engine.set_room_pin(Some(chosen))
+}
+
+#[tauri::command]
+fn set_channel_params(
+    state: State<'_, HostState>,
+    client_id: u8,
+    volume: f32,
+    muted: bool,
+    gate_threshold_db: f32,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_channel_params(client_id, volume, muted, gate_threshold_db)
+}
+
+#[tauri::command]
+fn kick_client(state: State<'_, HostState>, client_id: u8) -> Result<(), String> {
+    state.engine.kick_client(client_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_master_params(
+    state: State<'_, HostState>,
+    master_gain: f32,
+    reverb_wet: f32,
+    muted: bool,
+) -> Result<(), String> {
+    state.engine.set_master_params(master_gain, reverb_wet, muted);
+    Ok(())
+}
+
+fn shutdown_host(app: &AppHandle) {
+    if let Some(state) = app.try_state::<HostState>() {
+        state.engine.stop();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let lan_ip = detect_lan_ipv4();
+    let engine = Arc::new(HostEngine::new(lan_ip, DEFAULT_CONTROL_PORT, DEFAULT_AUDIO_PORT));
+    let _ = engine.start(HostStartConfig::default());
+
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_host_info, preview_dsp_meter])
-        .run(tauri::generate_context!())
-        .expect("error while running Kantair Host");
+        .manage(HostState { engine })
+        .invoke_handler(tauri::generate_handler![
+            get_host_snapshot,
+            list_output_devices,
+            set_output_device,
+            set_codec,
+            set_room_pin,
+            set_channel_params,
+            kick_client,
+            set_master_params
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Kantair Host")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                shutdown_host(app_handle);
+            }
+        });
 }
